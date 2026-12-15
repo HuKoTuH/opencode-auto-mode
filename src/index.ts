@@ -26,7 +26,12 @@ type ReviewerModel = { id: string; providerID: string; variant?: string };
 let reviewCounter = 0;
 
 const denialCounts = new Map<string, { consecutive: number; total: number }>();
-const projectDirCache = new Map<string, string | undefined>();
+const sessionInfoCache = new Map<string, SessionInfo>();
+
+interface SessionInfo {
+  dir: string | undefined;
+  model: ReviewerModel | undefined;
+}
 
 export default Plugin.define({
   id: "opencode-auto-mode",
@@ -89,7 +94,12 @@ async function evaluate(
   deps: EvaluateDeps,
   log: ReturnType<typeof createLogger>,
 ): Promise<void> {
-  const projectDir = await projectDirFor(ctx, event.sessionID, log);
+  const info = await sessionInfoFor(ctx, event.sessionID, log);
+  const projectDir = info.dir;
+  const reviewerModel = deps.reviewerModel ?? info.model;
+  if (reviewerModel) {
+    log.log(`reviewer model: ${reviewerModel.providerID}/${reviewerModel.id}`);
+  }
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
   });
@@ -110,7 +120,7 @@ async function evaluate(
 
   if (deps.reviewScope === "prompts" && event.effect !== "ask") return;
 
-  await reviewWithLLM(ctx, event, deps, projectDir, log);
+  await reviewWithLLM(ctx, event, { ...deps, reviewerModel }, projectDir, log);
 }
 
 interface Evaluation {
@@ -127,25 +137,39 @@ interface PluginContext {
     text(input: { prompt: string; model?: ReviewerModel | null }): Promise<{ text: string }>;
   };
   session: {
-    get(input: { sessionID: string }): Promise<{ location?: { directory?: string } }>;
+    get(
+      input: { sessionID: string },
+    ): Promise<{
+      location?: { directory?: string };
+      model?: { id: string; providerID: string; variant?: string };
+    }>;
     context(input: { sessionID: string }): Promise<unknown[]>;
   };
 }
 
-async function projectDirFor(
+async function sessionInfoFor(
   ctx: PluginContext,
   sessionID: string,
   log: ReturnType<typeof createLogger>,
-): Promise<string | undefined> {
-  if (projectDirCache.has(sessionID)) return projectDirCache.get(sessionID);
+): Promise<SessionInfo> {
+  const cached = sessionInfoCache.get(sessionID);
+  if (cached) return cached;
   try {
     const info = await withTimeout(ctx.session.get({ sessionID }), CONTEXT_TIMEOUT_MS);
-    const dir = info?.location?.directory;
-    projectDirCache.set(sessionID, dir);
-    return dir;
+    const entry: SessionInfo = {
+      dir: info?.location?.directory,
+      // The session's model is the reviewer default so auto-mode follows the
+      // model picked in the UI. The variant (reasoning effort) is deliberately
+      // not inherited: reviews run at the provider's default effort.
+      model: info?.model
+        ? { id: info.model.id, providerID: info.model.providerID }
+        : undefined,
+    };
+    sessionInfoCache.set(sessionID, entry);
+    return entry;
   } catch (err) {
-    log.log(`project dir lookup failed: ${err instanceof Error ? err.message : String(err)}`);
-    return undefined;
+    log.log(`session lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    return { dir: undefined, model: undefined };
   }
 }
 
