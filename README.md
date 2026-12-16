@@ -14,19 +14,14 @@ auto-**denies**, or **falls back to the user** when uncertain.
    {
      "$schema": "https://opencode.ai/config.json",
      "plugins": [
-       {
-         "package": "@mellena1/opencode-auto-mode",
-         "options": {
-           "model": { "id": "<cheap-model-id>", "providerID": "<your-provider>" }
-         }
-       }
+       { "package": "@mellena1/opencode-auto-mode" }
      ]
    }
    ```
 
-   Omit `model` to follow the model selected for the requesting session
-   (fork behavior; upstream sends your location's default model here). Set an
-   explicit `model` only to pin a dedicated reviewer.
+   The example omits `model`: the reviewer follows the model selected for the
+   requesting session (fork behavior). Set an explicit `options.model` only to
+   pin a dedicated reviewer.
 
 2. Restart the OpenCode service so the plugin loads:
 
@@ -262,7 +257,7 @@ To test local changes, register the checkout directly in your global config:
       // Local directory (not a file path — the server resolves <dir>/index.ts
       // and ignores package.json exports). The repo ships that entrypoint.
       "package": "/path/to/opencode-auto-mode",
-      "options": { "model": { "id": "...", "providerID": "..." } }
+      "options": {}
     }
   ]
 }
