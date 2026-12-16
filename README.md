@@ -271,6 +271,7 @@ To test local changes, register the checkout directly in your global config:
 The plugin tracks the published docs at
 <https://opencode.ai/v2/docs/build/plugins> and
 <https://opencode.ai/v2/docs/build/plugins/cli>.
+
 ## Fork notes (HuKoTuH/opencode-auto-mode)
 
 This fork changes one upstream behavior: when `options.model` is omitted, the
