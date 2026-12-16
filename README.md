@@ -24,8 +24,10 @@ auto-**denies**, or **falls back to the user** when uncertain.
    }
    ```
 
-   Omit `model` to use your location's default model. Pick something cheap —
-   it runs on every tier-3 permission evaluation.
+   Omit `model` to follow the model selected for the requesting session
+   (fork behavior; upstream sends your location's default model here, which
+   fails outright when that model isn't loaded on a local server). Set an
+   explicit `model` only to pin a dedicated cheap reviewer.
 
 2. Restart the OpenCode service so the plugin loads:
 
@@ -69,8 +71,10 @@ no separate registration needed.
 }
 ```
 
-- **`model`** — cheap LLM used for tier-3 review. Omit to use your
-  location's default model.
+- **`model`** — LLM used for tier-3 review. Omit to follow the requesting
+  session's selected model (fork behavior; upstream uses the location default).
+  The reasoning variant is not inherited: reviews run at the provider's
+  default effort.
 - **`review`** — `"all"` (default) reviews every evaluation that reaches
   tier 3, including ones OpenCode would silently allow. `"prompts"` reviews
   only evaluations whose computed effect is already `ask`.
@@ -268,3 +272,23 @@ To test local changes, register the checkout directly in your global config:
 The plugin tracks the published docs at
 <https://opencode.ai/v2/docs/build/plugins> and
 <https://opencode.ai/v2/docs/build/plugins/cli>.
+## Fork notes (HuKoTuH/opencode-auto-mode)
+
+This fork changes one upstream behavior: when `options.model` is omitted, the
+tier-3 reviewer runs on the model selected for the requesting session
+(`providerID` + `id`, without the reasoning variant), so auto-mode follows
+whatever model you pick in the UI — across Strata and Unsloth Studio — without
+pinning a reviewer model that a local server may not have loaded.
+
+- `options.model` still overrides the session model when set.
+- The chosen reviewer model is logged as `reviewer model: <providerID>/<id>`
+  in events.log for diagnostics.
+- Failure handling is unchanged: any reviewer error escalates to you.
+
+### Updating from upstream
+
+```sh
+git fetch upstream
+git checkout main && git merge --ff-only upstream/main
+git checkout patch/session-model && git rebase main
+```
