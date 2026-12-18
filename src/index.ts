@@ -152,8 +152,9 @@ async function sessionInfoFor(
   sessionID: string,
   log: ReturnType<typeof createLogger>,
 ): Promise<SessionInfo> {
-  const cached = sessionInfoCache.get(sessionID);
-  if (cached) return cached;
+  // Re-read the session on every review: the UI can switch the session model
+  // mid-session, and a cached model pins the reviewer to a name the local
+  // server no longer serves ("not loaded" -> escalate to the user).
   try {
     const info = await withTimeout(ctx.session.get({ sessionID }), CONTEXT_TIMEOUT_MS);
     const entry: SessionInfo = {
@@ -168,6 +169,9 @@ async function sessionInfoFor(
     sessionInfoCache.set(sessionID, entry);
     return entry;
   } catch (err) {
+    // The cache is now only a fallback for a failed session lookup.
+    const cached = sessionInfoCache.get(sessionID);
+    if (cached) return cached;
     log.log(`session lookup failed: ${err instanceof Error ? err.message : String(err)}`);
     return { dir: undefined, model: undefined };
   }
