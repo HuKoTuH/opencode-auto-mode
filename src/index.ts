@@ -28,6 +28,21 @@ let reviewCounter = 0;
 const denialCounts = new Map<string, { consecutive: number; total: number }>();
 const sessionInfoCache = new Map<string, SessionInfo>();
 
+// Reviews share a single local model: serialize them so concurrent permission
+// asks queue behind each other instead of saturating the server and blowing
+// the per-attempt timeout (observed: four skill-load reviews fired within
+// 15 ms all timed out at 30 s, while serial reviews finished in 2-4 s).
+let reviewQueue: Promise<void> = Promise.resolve();
+
+function serializeReview<T>(run: () => Promise<T>): Promise<T> {
+  const result = reviewQueue.then(run, run);
+  reviewQueue = result.then(
+    () => {},
+    () => {},
+  );
+  return result;
+}
+
 interface SessionInfo {
   dir: string | undefined;
   model: ReviewerModel | undefined;
@@ -120,7 +135,7 @@ async function evaluate(
 
   if (deps.reviewScope === "prompts" && event.effect !== "ask") return;
 
-  await reviewWithLLM(ctx, event, { ...deps, reviewerModel }, projectDir, log);
+  await serializeReview(() => reviewWithLLM(ctx, event, { ...deps, reviewerModel }, projectDir, log));
 }
 
 interface Evaluation {
