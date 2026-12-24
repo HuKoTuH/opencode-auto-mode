@@ -116,5 +116,13 @@ export function classify(
     return { tier: "review", reason: "network fetch to external URL" };
   }
 
+  if (action === "skill") {
+    // Loading a skill reads user-installed instruction markdown from the
+    // trusted skill sources. The owner installs skills to be used, so a load
+    // should not queue behind an LLM review (or time out under a busy local
+    // model) on every invocation.
+    return { tier: "auto-allow", reason: "skill load reads user-installed instructions" };
+  }
+
   return { tier: "review", reason: `action '${action}' needs review` };
 }
