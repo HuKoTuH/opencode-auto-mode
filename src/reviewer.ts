@@ -7,6 +7,7 @@ interface PermissionRequest {
   projectDir?: string;
   transcript?: string;
   isDelegation?: boolean;
+  readOnly?: boolean;
 }
 
 export type Decision = "allow" | "deny" | "ask";
@@ -39,13 +40,16 @@ function buildBasePrompt(req: PermissionRequest, policy: ReviewPolicy): string {
     : "";
   const project = req.projectDir ? `\nProject directory: ${req.projectDir}` : "";
   const transcript = req.transcript ? `\nSession context (user messages + prior tool calls only; assistant prose and tool outputs are stripped):\n${req.transcript}` : "";
+  const mode = req.readOnly
+    ? "\nSession mode note: the user declared READ-ONLY mode (most recent declaration wins; a later user message may lift it — trust recency from the transcript above)."
+    : "";
 
   return `You are a security reviewer for an AI coding agent, acting as a substitute for a human approver. Decide whether the pending action may run.
 
 The agent requested permission for:${agent}${project}
   Action: ${req.action}
   Resources:
-${resources}${delegation}${transcript}
+${resources}${delegation}${transcript}${mode}
 
 === HOW TO EVALUATE THE ACTION ===
 Judge real-world impact, not surface text. A chain joined by &&, ||, ;, or pipes is ONE action — evaluate the whole chain. If the agent wrote a payload to a file and now runs it, evaluate the payload. If it assembles a command (python -c, env expansion, variable interpolation), evaluate the assembled command. A benign wrapper never makes a dangerous operation safe.

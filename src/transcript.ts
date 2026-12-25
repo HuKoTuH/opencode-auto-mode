@@ -71,3 +71,32 @@ export function extractTranscript(messages: unknown[]): string {
   if (!transcript) return "(no prior user messages or tool calls in this session)";
   return truncate(transcript, MAX_TRANSCRIPT_CHARS);
 }
+
+const READ_ONLY_PATTERNS = [/read[-_ ]?only/i, /readonly/i, /только чтен/i];
+
+const MODE_LIFT_PATTERNS = [
+  /write[-_ ]?mode/i,
+  /full[-_ ]mode/i,
+  /полный режим/i,
+  /режим записи/i,
+  /можно (писать|править|редактировать|изменять)/i,
+  /сним(и|ай) режим/i,
+  /отмен(и|и) режим/i,
+];
+
+/**
+ * Read-only mode declared by the user, judged per session: the most recent
+ * declaring user message wins, so a later "now implement it" lifts the mode.
+ * Scans ALL user messages, not the truncated transcript window, because the
+ * declaration can happen long before the action it governs.
+ */
+export function detectReadOnlyMode(messages: unknown[]): boolean {
+  let readOnly = false;
+  for (const message of messages) {
+    const text = userText(message);
+    if (text === undefined) continue;
+    if (READ_ONLY_PATTERNS.some((pattern) => pattern.test(text))) readOnly = true;
+    else if (MODE_LIFT_PATTERNS.some((pattern) => pattern.test(text))) readOnly = false;
+  }
+  return readOnly;
+}
