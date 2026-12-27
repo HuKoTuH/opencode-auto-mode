@@ -44,4 +44,8 @@ describe("detectReadOnlyMode", () => {
   it("stays on when later messages neither declare nor lift", () => {
     assert.equal(detectReadOnlyMode([user("read-only"), user("any further result?")]), true);
   });
+
+  it("returns false for an empty message list", () => {
+    assert.equal(detectReadOnlyMode([]), false);
+  });
 });

@@ -14,7 +14,7 @@ import {
   type PermissionRequest,
 } from "./reviewer.js";
 
-const REVIEW_TIMEOUT_MS = 30_000;
+const REVIEW_TIMEOUT_MS = 90_000;
 const CONTEXT_TIMEOUT_MS = 3_000;
 const MAX_REVIEW_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 1_000;
@@ -343,21 +343,37 @@ function escalate(
   event.message = failReason;
 }
 
+/**
+ * The local server reports which model it is actually serving when the
+ * requested one is unloaded: `The model "X" is not loaded; currently
+ * serving "Y"`. Retrying on Y keeps the review alive even when the session's
+ * model was switched out from under it.
+ */
+export function servedModelFromError(message: string): string | undefined {
+  return message.match(/currently serving "([^"]+)"/)?.[1];
+}
+
 async function attemptReview(
   ctx: PluginContext,
   prompt: string,
   reviewerModel: ReviewerModel | undefined,
   log: ReturnType<typeof createLogger>,
 ): Promise<{ text: string } | undefined> {
+  let model = reviewerModel;
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
     try {
       // Upstream generate.text takes only { prompt, model } — no session ID /
       // headers passthrough (verified on @opencode/plugin 2.0.14), so reviews
       // run without session affinity.
-      return await withTimeout(ctx.generate.text({ prompt, model: reviewerModel ?? null }), REVIEW_TIMEOUT_MS);
+      return await withTimeout(ctx.generate.text({ prompt, model: model ?? null }), REVIEW_TIMEOUT_MS);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.log(`review attempt ${attempt}/${MAX_REVIEW_ATTEMPTS} failed: ${msg}`);
+      const served = servedModelFromError(msg);
+      if (served && model?.id !== served && model?.providerID) {
+        log.log(`reviewer model fallback: ${model.id} -> ${served} (server is serving it)`);
+        model = { ...model, id: served };
+      }
       if (attempt < MAX_REVIEW_ATTEMPTS) {
         await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
       }

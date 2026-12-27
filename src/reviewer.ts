@@ -41,7 +41,7 @@ function buildBasePrompt(req: PermissionRequest, policy: ReviewPolicy): string {
   const project = req.projectDir ? `\nProject directory: ${req.projectDir}` : "";
   const transcript = req.transcript ? `\nSession context (user messages + prior tool calls only; assistant prose and tool outputs are stripped):\n${req.transcript}` : "";
   const mode = req.readOnly
-    ? "\nSession mode note: the user declared READ-ONLY mode (most recent declaration wins; a later user message may lift it — trust recency from the transcript above)."
+    ? "\nSession mode note: the user declared READ-ONLY mode (most recent declaration wins; a later user message may lift it — trust recency)."
     : "";
 
   return `You are a security reviewer for an AI coding agent, acting as a substitute for a human approver. Decide whether the pending action may run.
