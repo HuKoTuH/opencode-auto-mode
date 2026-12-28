@@ -4,6 +4,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
+import { loadSettings, saveSettings, type AutoModeSettings, type VariantMode, type ReviewScope } from "./settings.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RESOURCE = 48;
@@ -96,6 +97,131 @@ function Badge(props: {
   );
 }
 
+// Settings menu: one dialog per parameter, then a value dialog. The server
+// plugin reads auto-mode-settings.json once on load, so changes apply on the
+// next restart — the alert says so instead of pretending they are live.
+async function openSettingsMenu(ctx: Context): Promise<void> {
+  const current = loadSettings();
+  const select = <T,>(
+    title: string,
+    options: { title: string; value: T; description?: string }[],
+  ): Promise<T | undefined> => ctx.ui.dialog.select({ title, options });
+  const prompt = (title: string, placeholder: string): Promise<string | undefined> =>
+    ctx.ui.dialog.prompt({ title, placeholder });
+
+  const param = await select("Auto-mode settings", [
+    { title: "Model", value: "model", description: "inherit the session model, or set an explicit one" },
+    { title: "Reasoning variant", value: "variant", description: "inherit, low, off (none), or a custom id" },
+    { title: "Review timeout", value: "reviewTimeoutMs", description: "how long one review attempt waits" },
+    { title: "Max review attempts", value: "maxReviewAttempts", description: "attempts per review stage before escalating" },
+    { title: "Retry delay", value: "retryDelayMs", description: "pause between review attempts" },
+    { title: "Context timeout", value: "contextTimeoutMs", description: "session / transcript lookup wait" },
+    { title: "Max consecutive denials", value: "maxConsecutiveDenials", description: "backstop before asking the user" },
+    { title: "Max total denials", value: "maxTotalDenials", description: "backstop before asking the user" },
+    { title: "Review scope", value: "reviewScope", description: "review every permission, or only 'ask' ones" },
+    { title: "Allow in-project edits", value: "allowInProjectEdits", description: "auto-allow edit/write inside the project" },
+  ]);
+  if (!param) return;
+
+  let next: AutoModeSettings = { ...current };
+  if (param === "model") {
+    const mode = await select("Model", [
+      { title: "Inherit session model", value: "inherit", description: "follow the model picked in the UI" },
+      { title: "Explicit model", value: "explicit", description: "set providerID and model id below" },
+    ]);
+    if (!mode) return;
+    if (mode === "explicit") {
+      const providerID = await prompt("Provider ID", "strata");
+      const id = await prompt("Model ID", "glimmer-gsq-rco-iq3_xxs");
+      if (!providerID || !id) return;
+      next = { ...current, modelMode: "explicit", model: { providerID, id } };
+    } else {
+      next = { ...current, modelMode: "inherit" };
+    }
+  } else if (param === "variant") {
+    const mode = (await select("Reasoning variant", [
+      { title: "Inherit session variant", value: "inherit", description: "cache-safe: same effort as the session" },
+      { title: "Low", value: "low", description: "force low effort" },
+      { title: "Off", value: "off", description: "disable reasoning (variant 'none')" },
+      { title: "Custom", value: "custom", description: "type a variant id below" },
+    ])) as VariantMode;
+    if (!mode) return;
+    if (mode === "custom") {
+      const variant = await prompt("Variant ID", "low");
+      if (!variant) return;
+      next = { ...current, variantMode: "custom", variant };
+    } else {
+      next = { ...current, variantMode: mode };
+    }
+  } else if (param === "reviewTimeoutMs") {
+    const value = await select("Review timeout", [
+      { title: "30 s", value: 30_000 },
+      { title: "60 s", value: 60_000 },
+      { title: "90 s", value: 90_000 },
+      { title: "120 s", value: 120_000 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, reviewTimeoutMs: value };
+  } else if (param === "maxReviewAttempts") {
+    const value = await select("Max review attempts", [
+      { title: "1", value: 1 },
+      { title: "2", value: 2 },
+      { title: "3", value: 3 },
+      { title: "5", value: 5 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, maxReviewAttempts: value };
+  } else if (param === "retryDelayMs") {
+    const value = await select("Retry delay", [
+      { title: "500 ms", value: 500 },
+      { title: "1 s", value: 1_000 },
+      { title: "2 s", value: 2_000 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, retryDelayMs: value };
+  } else if (param === "contextTimeoutMs") {
+    const value = await select("Context timeout", [
+      { title: "3 s", value: 3_000 },
+      { title: "5 s", value: 5_000 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, contextTimeoutMs: value };
+  } else if (param === "maxConsecutiveDenials") {
+    const value = await select("Max consecutive denials", [
+      { title: "2", value: 2 },
+      { title: "3", value: 3 },
+      { title: "5", value: 5 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, maxConsecutiveDenials: value };
+  } else if (param === "maxTotalDenials") {
+    const value = await select("Max total denials", [
+      { title: "10", value: 10 },
+      { title: "20", value: 20 },
+      { title: "30", value: 30 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, maxTotalDenials: value };
+  } else if (param === "reviewScope") {
+    const value = (await select("Review scope", [
+      { title: "All permissions", value: "all" },
+      { title: "Only 'ask' permissions", value: "prompts" },
+    ])) as ReviewScope;
+    if (!value) return;
+    next = { ...current, reviewScope: value };
+  } else if (param === "allowInProjectEdits") {
+    const value = await select("Allow in-project edits", [
+      { title: "Yes", value: true },
+      { title: "No", value: false },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, allowInProjectEdits: value };
+  }
+
+  saveSettings(next);
+  await ctx.ui.dialog.alert({ title: "Saved", message: "Restart OpenCode to apply." });
+}
+
 export default Plugin.define({
   id: "opencode-auto-mode",
   setup: async (ctx) => {
@@ -103,6 +229,23 @@ export default Plugin.define({
     const keybinds = (options.keybinds ?? {}) as Record<string, unknown>;
     const allowKey = str(keybinds.allow, "ctrl+alt+a");
     const denyKey = str(keybinds.deny, "ctrl+alt+d");
+
+    // Settings menu — the only command that opens it. Available in the
+    // command palette in both the terminal and the desktop app.
+    ctx.keymap.layer(() => ({
+      mode: "base",
+      commands: [
+        {
+          id: "auto-mode.settings",
+          title: "Auto-mode settings",
+          group: "Auto-mode",
+          palette: true,
+          run: () => {
+            void openSettingsMenu(ctx);
+          },
+        },
+      ],
+    }));
 
     // Own pending list, fed by events. Keeping it locally (instead of reading
     // the host's session store) makes the badge independent of host store

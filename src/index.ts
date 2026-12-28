@@ -4,6 +4,7 @@ import { classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
+import { loadSettings, variantForMode } from "./settings.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
   buildStage1Prompt,
@@ -14,12 +15,16 @@ import {
   type PermissionRequest,
 } from "./reviewer.js";
 
-const REVIEW_TIMEOUT_MS = 90_000;
-const CONTEXT_TIMEOUT_MS = 3_000;
-const MAX_REVIEW_ATTEMPTS = 3;
-const RETRY_DELAY_MS = 1_000;
-const MAX_CONSECUTIVE_DENIALS = 3;
-const MAX_TOTAL_DENIALS = 20;
+// All tuning knobs come from auto-mode-settings.json (see settings.ts);
+// the server plugin reads them once on load, and the TUI / CLI menu writes
+// them. Defaults match the values the plugin used before settings existed.
+const settings = loadSettings();
+const REVIEW_TIMEOUT_MS = settings.reviewTimeoutMs;
+const CONTEXT_TIMEOUT_MS = settings.contextTimeoutMs;
+const MAX_REVIEW_ATTEMPTS = settings.maxReviewAttempts;
+const RETRY_DELAY_MS = settings.retryDelayMs;
+const MAX_CONSECUTIVE_DENIALS = settings.maxConsecutiveDenials;
+const MAX_TOTAL_DENIALS = settings.maxTotalDenials;
 
 type ReviewerModel = { id: string; providerID: string; variant?: string };
 
@@ -58,10 +63,13 @@ export default Plugin.define({
       model?: ReviewerModel;
       review?: "all" | "prompts";
     } & PolicyOptions & { allowInProjectEdits?: boolean };
-    const reviewerModel = options.model;
-    const reviewScope = options.review === "prompts" ? "prompts" : "all";
+    // Settings menu overrides the plugin options: explicit model / scope /
+    // allowInProjectEdits in settings.json win over the registration options.
+    const reviewerModel =
+      settings.modelMode === "explicit" && settings.model ? settings.model : options.model;
+    const reviewScope = settings.reviewScope ?? (options.review === "prompts" ? "prompts" : "all");
     const policy = defaultPolicy(options);
-    const allowInProjectEdits = options.allowInProjectEdits !== false;
+    const allowInProjectEdits = settings.allowInProjectEdits ?? (options.allowInProjectEdits !== false);
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
@@ -114,7 +122,11 @@ async function evaluate(
   const projectDir = info.dir;
   const reviewerModel = deps.reviewerModel ?? info.model;
   if (reviewerModel) {
-    log.log(`reviewer model: ${reviewerModel.providerID}/${reviewerModel.id}`);
+    log.log(
+      `reviewer model: ${reviewerModel.providerID}/${reviewerModel.id}${
+        reviewerModel.variant ? ` variant=${reviewerModel.variant}` : ""
+      }`,
+    );
   }
   const messages = await messagesFor(ctx, event.sessionID, log);
   const readOnly = messages ? detectReadOnlyMode(messages) : false;
@@ -182,10 +194,15 @@ async function sessionInfoFor(
     const entry: SessionInfo = {
       dir: info?.location?.directory,
       // The session's model is the reviewer default so auto-mode follows the
-      // model picked in the UI. The variant (reasoning effort) is deliberately
-      // not inherited: reviews run at the provider's default effort.
+      // model picked in the UI. The variant (reasoning effort) follows
+      // settings.variantMode: "inherit" keeps the session's variant
+      // (cache-safe), "low" / "off" / "custom" override it.
       model: info?.model
-        ? { id: info.model.id, providerID: info.model.providerID }
+        ? {
+            id: info.model.id,
+            providerID: info.model.providerID,
+            variant: variantForMode(settings.variantMode, settings.variant, info.model.variant),
+          }
         : undefined,
     };
     sessionInfoCache.set(sessionID, entry);
