@@ -3,7 +3,7 @@ import { createLogger } from "./logger.js";
 import { classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
-import { extractTranscript } from "./transcript.js";
+import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
   buildStage1Prompt,
@@ -14,7 +14,7 @@ import {
   type PermissionRequest,
 } from "./reviewer.js";
 
-const REVIEW_TIMEOUT_MS = 30_000;
+const REVIEW_TIMEOUT_MS = 90_000;
 const CONTEXT_TIMEOUT_MS = 3_000;
 const MAX_REVIEW_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 1_000;
@@ -101,6 +101,7 @@ interface EvaluateDeps {
   reviewScope: "all" | "prompts";
   policy: ReviewPolicy;
   allowInProjectEdits: boolean;
+  readOnly?: boolean;
 }
 
 async function evaluate(
@@ -115,8 +116,12 @@ async function evaluate(
   if (reviewerModel) {
     log.log(`reviewer model: ${reviewerModel.providerID}/${reviewerModel.id}`);
   }
+  const messages = await messagesFor(ctx, event.sessionID, log);
+  const readOnly = messages ? detectReadOnlyMode(messages) : false;
+  if (readOnly) log.log("session mode: read-only (user-declared)");
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
+    readOnly,
   });
   log.logJSON("classification", { ...classification, effect: event.effect });
 
@@ -135,7 +140,9 @@ async function evaluate(
 
   if (deps.reviewScope === "prompts" && event.effect !== "ask") return;
 
-  await serializeReview(() => reviewWithLLM(ctx, event, { ...deps, reviewerModel }, projectDir, log));
+  await serializeReview(() =>
+    reviewWithLLM(ctx, event, { ...deps, reviewerModel, readOnly }, projectDir, log, messages),
+  );
 }
 
 interface Evaluation {
@@ -192,9 +199,17 @@ async function sessionInfoFor(
   }
 }
 
-async function transcriptFor(ctx: PluginContext, sessionID: string): Promise<string | undefined> {
-  const messages = await withTimeout(ctx.session.context({ sessionID }), CONTEXT_TIMEOUT_MS);
-  return extractTranscript(messages);
+async function messagesFor(
+  ctx: PluginContext,
+  sessionID: string,
+  log: ReturnType<typeof createLogger>,
+): Promise<unknown[] | undefined> {
+  try {
+    return await withTimeout(ctx.session.context({ sessionID }), CONTEXT_TIMEOUT_MS);
+  } catch (err) {
+    log.log(`transcript lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
 }
 
 async function reviewWithLLM(
@@ -203,6 +218,7 @@ async function reviewWithLLM(
   deps: EvaluateDeps,
   projectDir: string | undefined,
   log: ReturnType<typeof createLogger>,
+  messages: unknown[] | undefined,
 ): Promise<void> {
   log.log("reviewing...");
 
@@ -217,12 +233,7 @@ async function reviewWithLLM(
     resources: [...event.resources],
   });
 
-  let transcript: string | undefined;
-  try {
-    transcript = await transcriptFor(ctx, event.sessionID);
-  } catch (err) {
-    log.log(`transcript lookup failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  const transcript = messages ? extractTranscript(messages) : undefined;
 
   const req: PermissionRequest = {
     action: event.action,
@@ -231,6 +242,7 @@ async function reviewWithLLM(
     projectDir,
     transcript,
     isDelegation: event.action === "task" || event.action === "subagent",
+    readOnly: deps.readOnly ?? false,
   };
 
   const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
@@ -331,21 +343,37 @@ function escalate(
   event.message = failReason;
 }
 
+/**
+ * The local server reports which model it is actually serving when the
+ * requested one is unloaded: `The model "X" is not loaded; currently
+ * serving "Y"`. Retrying on Y keeps the review alive even when the session's
+ * model was switched out from under it.
+ */
+export function servedModelFromError(message: string): string | undefined {
+  return message.match(/currently serving "([^"]+)"/)?.[1];
+}
+
 async function attemptReview(
   ctx: PluginContext,
   prompt: string,
   reviewerModel: ReviewerModel | undefined,
   log: ReturnType<typeof createLogger>,
 ): Promise<{ text: string } | undefined> {
+  let model = reviewerModel;
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
     try {
       // Upstream generate.text takes only { prompt, model } — no session ID /
       // headers passthrough (verified on @opencode/plugin 2.0.14), so reviews
       // run without session affinity.
-      return await withTimeout(ctx.generate.text({ prompt, model: reviewerModel ?? null }), REVIEW_TIMEOUT_MS);
+      return await withTimeout(ctx.generate.text({ prompt, model: model ?? null }), REVIEW_TIMEOUT_MS);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.log(`review attempt ${attempt}/${MAX_REVIEW_ATTEMPTS} failed: ${msg}`);
+      const served = servedModelFromError(msg);
+      if (served && model?.id !== served && model?.providerID) {
+        log.log(`reviewer model fallback: ${model.id} -> ${served} (server is serving it)`);
+        model = { ...model, id: served };
+      }
       if (attempt < MAX_REVIEW_ATTEMPTS) {
         await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
       }

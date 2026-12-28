@@ -9,6 +9,7 @@ export interface Classification {
 
 export interface ClassifyOptions {
   projectDir?: string;
+  readOnly?: boolean;
 }
 
 const SAFE_TOOL_ACTIONS = new Set(["read", "glob", "grep", "websearch"]);
@@ -103,6 +104,9 @@ export function classify(
   if ((action === "edit" || action === "write") && options?.projectDir) {
     const targets = fileTargets(resources);
     if (targets.length > 0 && targets.every((target) => isInProject(target, options.projectDir as string))) {
+      if (options.readOnly) {
+        return { tier: "review", reason: "file modification while the user declared read-only mode" };
+      }
       return { tier: "auto-allow", reason: "in-project edit reviewable via version control" };
     }
     return { tier: "review", reason: "file modification outside the project directory" };
