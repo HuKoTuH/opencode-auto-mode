@@ -120,6 +120,7 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     { title: "Max total denials", value: "maxTotalDenials", description: "backstop before asking the user" },
     { title: "Review scope", value: "reviewScope", description: "review every permission, or only 'ask' ones" },
     { title: "Allow in-project edits", value: "allowInProjectEdits", description: "auto-allow edit/write inside the project" },
+    { title: "Use second slot for reviewer", value: "useSecondSlot", description: "Strata parallel=2 keeps chat cache in slot 0" },
   ]);
   if (!param) return;
 
@@ -128,6 +129,7 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     const mode = await select("Model", [
       { title: "Inherit session model", value: "inherit", description: "follow the model picked in the UI" },
       { title: "Explicit model", value: "explicit", description: "set providerID and model id below" },
+      { title: "Built-in model", value: "builtin", description: "the plugin's researched reviewer model" },
     ]);
     if (!mode) return;
     if (mode === "explicit") {
@@ -135,6 +137,8 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
       const id = await prompt("Model ID", "glimmer-gsq-rco-iq3_xxs");
       if (!providerID || !id) return;
       next = { ...current, modelMode: "explicit", model: { providerID, id } };
+    } else if (mode === "builtin") {
+      next = { ...current, modelMode: "builtin" };
     } else {
       next = { ...current, modelMode: "inherit" };
     }
@@ -216,6 +220,13 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     ]);
     if (value === undefined) return;
     next = { ...current, allowInProjectEdits: value };
+  } else if (param === "useSecondSlot") {
+    const value = await select("Use second slot for reviewer", [
+      { title: "Yes", value: true, description: "reviews run without serializeReview" },
+      { title: "No", value: false, description: "reviews serialize behind each other" },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, useSecondSlotForReviewer: value };
   }
 
   saveSettings(next);

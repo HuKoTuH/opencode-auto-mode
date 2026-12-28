@@ -4,7 +4,7 @@ import { classify } from "./tiers.js";
 import { recordDecision } from "./state.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
-import { loadSettings, variantForMode } from "./settings.js";
+import { BUILTIN_MODEL, loadSettings, variantForMode } from "./settings.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
   buildStage1Prompt,
@@ -63,10 +63,14 @@ export default Plugin.define({
       model?: ReviewerModel;
       review?: "all" | "prompts";
     } & PolicyOptions & { allowInProjectEdits?: boolean };
-    // Settings menu overrides the plugin options: explicit model / scope /
-    // allowInProjectEdits in settings.json win over the registration options.
+    // Settings menu overrides the plugin options: builtin / explicit model,
+    // scope, and allowInProjectEdits in settings.json win over registration.
     const reviewerModel =
-      settings.modelMode === "explicit" && settings.model ? settings.model : options.model;
+      settings.modelMode === "builtin"
+        ? BUILTIN_MODEL
+        : settings.modelMode === "explicit" && settings.model
+          ? settings.model
+          : options.model;
     const reviewScope = settings.reviewScope ?? (options.review === "prompts" ? "prompts" : "all");
     const policy = defaultPolicy(options);
     const allowInProjectEdits = settings.allowInProjectEdits ?? (options.allowInProjectEdits !== false);
@@ -152,9 +156,17 @@ async function evaluate(
 
   if (deps.reviewScope === "prompts" && event.effect !== "ask") return;
 
-  await serializeReview(() =>
-    reviewWithLLM(ctx, event, { ...deps, reviewerModel, readOnly }, projectDir, log, messages),
-  );
+  const run = () =>
+    reviewWithLLM(ctx, event, { ...deps, reviewerModel, readOnly }, projectDir, log, messages);
+  // With a second engine slot (Strata parallel=2), the reviewer request takes
+  // slot 1 and the chat keeps its cached conversation in slot 0 — no need to
+  // serialize. Without it, reviews queue behind each other so a single slot
+  // is not saturated.
+  if (settings.useSecondSlotForReviewer) {
+    await run();
+  } else {
+    await serializeReview(run);
+  }
 }
 
 interface Evaluation {

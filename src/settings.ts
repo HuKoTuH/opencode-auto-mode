@@ -1,15 +1,30 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export type ModelMode = "inherit" | "explicit";
+export type ModelMode = "inherit" | "explicit" | "builtin";
 export type VariantMode = "inherit" | "low" | "off" | "custom";
 export type ReviewScope = "all" | "prompts";
 
+// Built-in reviewer model, researched for this role: a MoE with ~3B active
+// parameters is the sweet spot on CPU — active params decide CPU speed, and
+// 3B active is smart enough to judge authorization / blast radius. Qwen4-35B-A3B
+// (this quant) is already served by Strata, so no reload is needed.
+export const BUILTIN_MODEL = {
+  providerID: "strata",
+  id: "qwen4-35b-a3b-gsq-rco-q4_k_s-abliterated",
+};
+
 export interface AutoModeSettings {
-  /** "inherit" follows the session's model; "explicit" uses `model` below. */
+  /** "inherit" follows the session's model; "explicit" uses `model`; "builtin" uses BUILTIN_MODEL. */
   modelMode: ModelMode;
   /** Explicit reviewer model, used only when modelMode is "explicit". */
   model?: { id: string; providerID: string };
+  /**
+   * When true, reviews run without serializeReview — the second engine slot
+   * (Strata `parallel: 2`) holds the reviewer request, so the chat's cached
+   * conversation in slot 0 is not evicted. Set Strata parallel=2 first.
+   */
+  useSecondSlotForReviewer: boolean;
   /**
    * Reasoning effort for reviews. "inherit" keeps the session's variant
    * (cache-safe — the provider prompt cache is keyed by effort), "low" forces
@@ -39,6 +54,7 @@ export interface AutoModeSettings {
 export const DEFAULT_SETTINGS: AutoModeSettings = {
   modelMode: "inherit",
   variantMode: "inherit",
+  useSecondSlotForReviewer: false,
   reviewTimeoutMs: 90_000,
   maxReviewAttempts: 3,
   retryDelayMs: 1_000,

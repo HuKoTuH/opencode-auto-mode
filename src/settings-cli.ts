@@ -36,6 +36,7 @@ async function main(): Promise<void> {
       { label: "Max total denials", value: "maxTotalDenials" },
       { label: "Review scope", value: "reviewScope" },
       { label: "Allow in-project edits", value: "allowInProjectEdits" },
+      { label: "Use second slot for reviewer", value: "useSecondSlot" },
       { label: "Done", value: "done" },
     ]);
     if (!param || param === "done") break;
@@ -45,6 +46,7 @@ async function main(): Promise<void> {
       const mode = await pick("Model", [
         { label: "Inherit session model", value: "inherit" },
         { label: "Explicit model", value: "explicit" },
+        { label: "Built-in model", value: "builtin" },
       ]);
       if (!mode) continue;
       if (mode === "explicit") {
@@ -52,6 +54,8 @@ async function main(): Promise<void> {
         const id = await ask("Model ID: ");
         if (!providerID || !id) continue;
         next = { ...current, modelMode: "explicit", model: { providerID, id } };
+      } else if (mode === "builtin") {
+        next = { ...current, modelMode: "builtin" };
       } else {
         next = { ...current, modelMode: "inherit" };
       }
@@ -133,6 +137,13 @@ async function main(): Promise<void> {
       ]);
       if (value === undefined) continue;
       next = { ...current, allowInProjectEdits: value };
+    } else if (param === "useSecondSlot") {
+      const value = await pick("Use second slot for reviewer", [
+        { label: "Yes", value: true },
+        { label: "No", value: false },
+      ]);
+      if (value === undefined) continue;
+      next = { ...current, useSecondSlotForReviewer: value };
     }
 
     saveSettings(next);

@@ -47,6 +47,12 @@ describe("classify", () => {
     assert.match(outside.reason, /outside/);
   });
 
+  it("auto-allows in-project edits even in read-only mode", () => {
+    const result = classify("edit", ["src/index.ts"], { projectDir: "/repo", readOnly: true });
+    assert.equal(result.tier, "auto-allow");
+    assert.match(result.reason, /version control/);
+  });
+
   it("reviews edits when the project directory is unknown", () => {
     assert.equal(classify("edit", ["src/index.ts"]).tier, "review");
   });
