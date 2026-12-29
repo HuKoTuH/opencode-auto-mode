@@ -6,6 +6,7 @@ import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.j
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
 import { BUILTIN_MODEL, loadSettings, variantForMode } from "./settings.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
+import { getEngine, stopEngine } from "./engine.js";
 import {
   buildStage1Prompt,
   buildStage2Prompt,
@@ -103,6 +104,7 @@ export default Plugin.define({
     return () => {
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
+      void stopEngine();
       log.log("=== plugin unloaded ===");
     };
   },
@@ -382,6 +384,21 @@ export function servedModelFromError(message: string): string | undefined {
   return message.match(/currently serving "([^"]+)"/)?.[1];
 }
 
+/**
+ * Review generation seam: the local llama-server engine when it is enabled
+ * and up, otherwise the host's ctx.generate.text. Exported for tests; the
+ * retry/timeout loop around it lives in attemptReview.
+ */
+export async function reviewGenerate(
+  useEngine: boolean,
+  engine: { chat(p: string): Promise<string> } | undefined,
+  ctxGenerate: (prompt: string) => Promise<{ text: string }>,
+  prompt: string,
+): Promise<string> {
+  if (useEngine && engine) return engine.chat(prompt);
+  return (await ctxGenerate(prompt)).text;
+}
+
 async function attemptReview(
   ctx: PluginContext,
   prompt: string,
@@ -391,10 +408,23 @@ async function attemptReview(
   let model = reviewerModel;
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
     try {
+      // Engine path: the local server ignores the model argument, and its
+      // errors carry no "currently serving" hint, so the servedModelFromError
+      // fallback below simply never triggers there.
       // Upstream generate.text takes only { prompt, model } — no session ID /
       // headers passthrough (verified on @opencode/plugin 2.0.14), so reviews
       // run without session affinity.
-      return await withTimeout(ctx.generate.text({ prompt, model: model ?? null }), REVIEW_TIMEOUT_MS);
+      const engine = await getEngine(settings, (m) => log.log(m));
+      const text = await withTimeout(
+        reviewGenerate(
+          settings.engineEnabled,
+          engine,
+          (p) => ctx.generate.text({ prompt: p, model: model ?? null }),
+          prompt,
+        ),
+        REVIEW_TIMEOUT_MS,
+      );
+      return { text };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.log(`review attempt ${attempt}/${MAX_REVIEW_ATTEMPTS} failed: ${msg}`);

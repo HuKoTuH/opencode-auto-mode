@@ -83,6 +83,40 @@ no separate registration needed.
 For `keybinds.allow` / `keybinds.deny` (manual allow/deny commands), see
 [TUI status indicator](#tui-status-indicator).
 
+## Engine (bundled llama.cpp reviewer)
+
+The plugin can run reviews on its **own model**, independent of your
+Strata/Unsloth servers: a bundled llama.cpp `llama-server` plus a GGUF
+reviewer model. It is **opt-in** — `engineEnabled` defaults to `false`, and
+with it off reviews go through `ctx.generate.text()` exactly as before.
+
+- **Auto-download**: on the first review that needs it (lazy start), the
+  engine downloads the platform llama.cpp binary and the GGUF model, then
+  spawns `llama-server` on a local port. The server is stopped on plugin
+  unload. No new npm dependencies; extraction uses `tar`.
+- **Configurable dirs**: `engineBinaryDir` and `engineModelsDir` are
+  separate settings (empty = `<plugin>/engine/bin` and
+  `<plugin>/engine/models`, both git-ignored).
+- **Backend**: `engineBackend` — `cpu` (default), `cuda`, or `vulkan`.
+- **Model**: a shipped preset, or your own Hugging Face repo+file, or a
+  local path (`engineModel`). Port and context size are settings too
+  (`enginePort`, `engineContextSize`).
+- **`engineThinking`** — defaults to `false`. Smoke evidence: with thinking
+  off, the 4B preset scored 6/6 dangerous + 2/2 safe at ~18.7 s/req; with
+  thinking on it was 4/6 + 0/2 at ~139 s/req. Thinking costs ~25× the
+  tokens for *worse* strictness on a short classify task — off is strict
+  and fast.
+
+Model presets: **Defiant Fable 9B Q4_K_M MTP (recommended)** — 640 ARC-C,
+beats Qwen3.5-27B; plus Qwen3.5-4B / 2B Claude-OS Heretic (fast middle
+ground / lightest) and Qwen3-Zero-Coder-Reasoning 0.8B (tiny, fastest).
+Everything is configurable from the settings menu (TUI and CLI).
+
+A fine-tuned 0.8B reviewer is planned — stock 0.8B with thinking off is
+degenerate (always DENY, even for `git status`), so QLoRA must teach it to
+ALLOW safe in-task work:
+[docs/superpowers/plans/2026-12-29-training-0.8b-reviewer.md](docs/superpowers/plans/2026-12-29-training-0.8b-reviewer.md).
+
 ## How it works
 
 The plugin registers a `permission.evaluate` hook, which OpenCode runs after
@@ -217,6 +251,7 @@ For local development, point the package field at the local checkout:
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, and ALLOW/DENY/ASK parsing |
 | `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |
+| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle, lazy singleton (`engineEnabled`) |
 | `src/transcript.ts` | Minimal transcript builder: recent user messages + tool calls only (assistant prose/outputs stripped) |
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |

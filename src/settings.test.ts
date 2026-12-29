@@ -1,6 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { loadSettings, variantForMode } from "./settings.js";
+import * as fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_SETTINGS,
+  ENGINE_PRESETS,
+  loadSettings,
+  saveSettings,
+  variantForMode,
+} from "./settings.js";
 
 describe("variantForMode", () => {
   it("inherits the session variant", () => {
@@ -28,5 +36,64 @@ describe("loadSettings", () => {
     assert.equal(typeof loaded.reviewTimeoutMs, "number");
     assert.equal(typeof loaded.maxReviewAttempts, "number");
     assert.ok(loaded.variantMode === "inherit" || loaded.variantMode === "low" || loaded.variantMode === "off" || loaded.variantMode === "custom");
+  });
+});
+
+describe("saveSettings persistence", () => {
+  it("round-trips through auto-mode-settings.json and cleans up", () => {
+    // The settings file lives at the plugin root (parent of src/), git-ignored.
+    // Regression: on Windows URL.pathname keeps a leading "/", so the old
+    // mkdirSync/write path failed and settings were never persisted.
+    const file = fileURLToPath(new URL("../auto-mode-settings.json", import.meta.url));
+    const previous = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+    try {
+      saveSettings({ ...DEFAULT_SETTINGS, reviewTimeoutMs: 12345 });
+      assert.ok(fs.existsSync(file), "settings file was not written");
+      assert.equal(loadSettings().reviewTimeoutMs, 12345);
+    } finally {
+      if (previous === null) fs.rmSync(file, { force: true });
+      else fs.writeFileSync(file, previous);
+    }
+  });
+});
+
+describe("engine settings", () => {
+  it("defaults the engine off with a recommended preset", () => {
+    assert.equal(DEFAULT_SETTINGS.engineEnabled, false);
+    assert.equal(DEFAULT_SETTINGS.engineThinking, false);
+    assert.equal(DEFAULT_SETTINGS.engineBackend, "cpu");
+    assert.deepEqual(DEFAULT_SETTINGS.engineModel, {
+      kind: "preset",
+      presetId: "defiant-fable-q4-km-mtp",
+    });
+    assert.equal(DEFAULT_SETTINGS.enginePort, 8123);
+    assert.equal(DEFAULT_SETTINGS.engineContextSize, 8192);
+  });
+
+  it("ships the Defiant Fable preset", () => {
+    const preset = ENGINE_PRESETS.find((p) => p.id === "defiant-fable-q4-km-mtp");
+    assert.ok(preset);
+    assert.equal(
+      preset.repo,
+      "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF",
+    );
+    assert.ok(preset.file.endsWith("Q4_K_M.gguf"));
+  });
+
+  it("ships the smaller CPU presets (4B, 2B, 0.8B)", () => {
+    const fourB = ENGINE_PRESETS.find((p) => p.id === "defiant-fable-4b-q4-km");
+    assert.ok(fourB);
+    assert.ok(fourB.repo.endsWith("THINKING-GGUF"));
+    assert.ok(fourB.file.endsWith("Q4_K_M.gguf"));
+
+    const twoB = ENGINE_PRESETS.find((p) => p.id === "defiant-fable-2b-q4-km");
+    assert.ok(twoB);
+    assert.ok(twoB.repo.endsWith("THINKING-GGUF"));
+    assert.ok(twoB.file.endsWith("Q4_K_M.gguf"));
+
+    const tiny = ENGINE_PRESETS.find((p) => p.id === "zero-coder-0-8b-q4-km");
+    assert.ok(tiny);
+    assert.equal(tiny.repo, "DavidAU/Qwen3-Zero-Coder-Reasoning-V2-0.8B-NEO-EX-GGUF");
+    assert.ok(tiny.file.endsWith("Q4_K_M-imat.gguf"));
   });
 });

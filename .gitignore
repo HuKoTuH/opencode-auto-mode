@@ -1,4 +1,5 @@
 node_modules/
+engine/
 auto-mode-settings.json
 .opencode/auto-mode-logs/
 *.tsbuildinfo

@@ -1,0 +1,267 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  ENGINE_PRESETS,
+  type AutoModeSettings,
+  type EngineBackend,
+} from "./settings.js";
+
+/** Minimal Bun global declaration — tsconfig uses types:["node"], no bun-types here. */
+declare const Bun: {
+  write(path: string | URL, data: Response | string): Promise<number>;
+};
+
+/** Pinned llama.cpp release; bump together with binaryAssetName. */
+const LLAMA_RELEASE_TAG = "b13368";
+
+/** Asset name for a (backend, platform, arch) triple, or undefined if unsupported. */
+export function binaryAssetName(
+  backend: EngineBackend,
+  platform: NodeJS.Platform,
+  arch: string,
+): string | undefined {
+  if (platform === "win32") {
+    if (backend === "cpu") return `llama-${LLAMA_RELEASE_TAG}-bin-win-cpu-x64.zip`;
+    if (backend === "cuda") return `llama-${LLAMA_RELEASE_TAG}-bin-win-cuda-12.4-x64.zip`;
+    if (backend === "vulkan") return `llama-${LLAMA_RELEASE_TAG}-bin-win-vulkan-x64.zip`;
+    return undefined;
+  }
+  if (platform === "linux") {
+    if (backend === "cpu") return `llama-${LLAMA_RELEASE_TAG}-bin-ubuntu-x64.tar.gz`;
+    if (backend === "cuda") return `llama-${LLAMA_RELEASE_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz`;
+    if (backend === "vulkan") return `llama-${LLAMA_RELEASE_TAG}-bin-ubuntu-vulkan-x64.tar.gz`;
+    return undefined;
+  }
+  if (platform === "darwin" && arch === "arm64") {
+    return `llama-${LLAMA_RELEASE_TAG}-bin-macos-arm64.tar.gz`;
+  }
+  return undefined;
+}
+
+// Plugin root (the directory holding src/). fileURLToPath, not URL.pathname:
+// on Windows pathname keeps a leading "/" that node:fs then cannot stat.
+const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+export function resolveBinaryDir(settings: AutoModeSettings): string {
+  return settings.engineBinaryDir || path.join(PLUGIN_ROOT, "engine", "bin");
+}
+
+export function resolveModelsDir(settings: AutoModeSettings): string {
+  return settings.engineModelsDir || path.join(PLUGIN_ROOT, "engine", "models");
+}
+
+/** Absolute path to the GGUF for the configured model, or undefined if unresolvable. */
+export function resolveModelPath(settings: AutoModeSettings): string | undefined {
+  const choice = settings.engineModel;
+  if (choice.kind === "path") return choice.path;
+  const modelsDir = resolveModelsDir(settings);
+  if (choice.kind === "hf") return path.join(modelsDir, choice.file);
+  const preset = ENGINE_PRESETS.find((p) => p.id === choice.presetId);
+  return preset ? path.join(modelsDir, preset.file) : undefined;
+}
+
+/** llama-server /v1/chat/completions response -> text content. */
+export function parseChatResponse(json: unknown): string {
+  const content = (json as { choices?: { message?: { content?: string } }[] })
+    .choices?.[0]?.message?.content;
+  if (typeof content !== "string" || content.length === 0) {
+    throw new Error("llama-server returned no content");
+  }
+  return content;
+}
+
+export interface EngineDeps {
+  existsSync: (p: string) => boolean;
+  mkdirSync: (p: string, opts?: { recursive?: boolean }) => void;
+  download: (url: string, dest: string) => Promise<void>;
+  extract: (archive: string, destDir: string) => Promise<void>;
+  /** Start llama-server; the handle only needs kill(). */
+  spawn: (exe: string, args: string[]) => { kill(): void };
+  /** Resolve once llama-server answers /health; reject when it never does. */
+  health: (base: string) => Promise<void>;
+  log: (message: string) => void;
+}
+
+/** How long the health poll waits for the model to load (CPU can be slow). */
+const HEALTH_TIMEOUT_MS = 180_000;
+
+const realDeps: EngineDeps = {
+  existsSync: (p) => fs.existsSync(p),
+  mkdirSync: (p, opts) => fs.mkdirSync(p, opts),
+  download: async (url, dest) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`download ${url} failed: ${res.status}`);
+    await Bun.write(dest, res);
+  },
+  extract: async (archive, destDir) => {
+    // bsdtar (tar on Windows/macOS/Linux) handles both zip and tar.gz.
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn("tar", ["-xf", archive, "-C", destDir], { stdio: "inherit" });
+      child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`tar exit ${code}`))));
+      child.on("error", reject);
+    });
+  },
+  spawn: (exe, args) => spawn(exe, args, { stdio: "inherit" }),
+  health: async (base) => {
+    const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+    while (true) {
+      try {
+        const res = await fetch(`${base}/health`);
+        if (res.ok) return;
+      } catch {
+        /* not up yet */
+      }
+      if (Date.now() > deadline) throw new Error("llama-server did not become healthy in time");
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  },
+  log: () => {},
+};
+
+const RELEASE_BASE = `https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_RELEASE_TAG}`;
+
+/** Path to the llama-server binary inside an extracted asset dir. */
+function binaryExe(destDir: string): string {
+  return path.join(destDir, process.platform === "win32" ? "llama-server.exe" : "llama-server");
+}
+
+export async function ensureBinary(
+  settings: AutoModeSettings,
+  log: (m: string) => void,
+  deps: EngineDeps = realDeps,
+): Promise<string> {
+  const dir = resolveBinaryDir(settings);
+  const exe = binaryExe(dir);
+  if (deps.existsSync(exe)) return exe;
+  const asset = binaryAssetName(settings.engineBackend, process.platform, process.arch);
+  if (!asset) throw new Error(`no llama.cpp asset for ${process.platform}/${process.arch}/${settings.engineBackend}`);
+  deps.mkdirSync(dir, { recursive: true });
+  const archive = path.join(dir, asset);
+  log(`engine: downloading ${asset}`);
+  await deps.download(`${RELEASE_BASE}/${asset}`, archive);
+  log(`engine: extracting ${asset}`);
+  await deps.extract(archive, dir);
+  if (!deps.existsSync(exe)) throw new Error(`llama-server not found after extracting ${asset}`);
+  return exe;
+}
+
+export async function ensureModel(
+  settings: AutoModeSettings,
+  log: (m: string) => void,
+  deps: EngineDeps = realDeps,
+): Promise<string> {
+  const target = resolveModelPath(settings);
+  if (!target) throw new Error("engine model does not resolve (unknown preset?)");
+  if (deps.existsSync(target)) return target;
+  const choice = settings.engineModel;
+  let url: string;
+  if (choice.kind === "hf") {
+    url = `https://huggingface.co/${choice.repo}/resolve/main/${choice.file}`;
+  } else if (choice.kind === "path") {
+    // Local path: the file is expected to already exist on disk.
+    throw new Error(`engine model file not found: ${target}`);
+  } else {
+    const preset = ENGINE_PRESETS.find((p) => p.id === choice.presetId)!;
+    url = `https://huggingface.co/${preset.repo}/resolve/main/${preset.file}`;
+  }
+  deps.mkdirSync(path.dirname(target), { recursive: true });
+  log(`engine: downloading model ${path.basename(target)}`);
+  await deps.download(url, target);
+  return target;
+}
+
+export interface EngineHandle {
+  chat(prompt: string): Promise<string>;
+  stop(): void;
+}
+
+/**
+ * Bring the engine up: make sure the binary and GGUF exist, spawn llama-server,
+ * and wait until it answers /health. The returned handle posts to
+ * /v1/chat/completions; stop() kills the server.
+ */
+export async function startEngine(
+  settings: AutoModeSettings,
+  log: (m: string) => void,
+  deps: EngineDeps = realDeps,
+): Promise<EngineHandle> {
+  const exe = await ensureBinary(settings, log, deps);
+  const model = await ensureModel(settings, log, deps);
+  const args = [
+    "-m", model,
+    "--host", "127.0.0.1",
+    "--port", String(settings.enginePort),
+    "-c", String(settings.engineContextSize),
+  ];
+  if (settings.engineBackend !== "cpu") args.push("--n-gpu-layers", "99");
+  log(`engine: spawning llama-server on port ${settings.enginePort}`);
+  const child = deps.spawn(exe, args);
+  const base = `http://127.0.0.1:${settings.enginePort}`;
+  try {
+    await deps.health(base);
+  } catch (err) {
+    // Don't leave a server running that never became usable.
+    child.kill();
+    throw err;
+  }
+  log("engine: llama-server healthy");
+  return {
+    async chat(prompt: string): Promise<string> {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0,
+          stream: false,
+          // llama-server ignores unknown kwargs, so this is harmless for
+          // non-thinking templates; thinking templates honour enable_thinking.
+          chat_template_kwargs: { enable_thinking: settings.engineThinking },
+        }),
+      });
+      if (!res.ok) throw new Error(`llama-server chat failed: ${res.status}`);
+      return parseChatResponse(await res.json());
+    },
+    stop(): void {
+      child.kill();
+    },
+  };
+}
+
+let enginePromise: Promise<EngineHandle> | undefined;
+
+/**
+ * Lazy singleton: start on first use when the engine is enabled. Caches the
+ * start *promise*, not the handle — two concurrent first reviews must share
+ * one llama-server instead of each spawning one on the same port. A failed
+ * start clears the cache so the next call retries.
+ */
+export async function getEngine(
+  settings: AutoModeSettings,
+  log: (m: string) => void,
+  deps: EngineDeps = realDeps,
+): Promise<EngineHandle | undefined> {
+  if (!settings.engineEnabled) return undefined;
+  if (!enginePromise) {
+    const started = startEngine(settings, log, deps);
+    enginePromise = started;
+    // A failed start clears the cache so the next call retries — but only
+    // while it is still the cached promise (stopEngine may have swapped in a
+    // newer start meanwhile).
+    started.catch(() => {
+      if (enginePromise === started) enginePromise = undefined;
+    });
+  }
+  return enginePromise;
+}
+
+export async function stopEngine(): Promise<void> {
+  const promise = enginePromise;
+  enginePromise = undefined;
+  // If the start is still pending, stop the handle once it is up rather than
+  // blocking unload on a server that may never become healthy.
+  const handle = await promise?.catch(() => undefined);
+  handle?.stop();
+}

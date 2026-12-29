@@ -4,7 +4,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
-import { loadSettings, saveSettings, type AutoModeSettings, type VariantMode, type ReviewScope } from "./settings.js";
+import { loadSettings, saveSettings, ENGINE_PRESETS, type AutoModeSettings, type VariantMode, type ReviewScope, type EngineBackend } from "./settings.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RESOURCE = 48;
@@ -121,6 +121,14 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     { title: "Review scope", value: "reviewScope", description: "review every permission, or only 'ask' ones" },
     { title: "Allow in-project edits", value: "allowInProjectEdits", description: "auto-allow edit/write inside the project" },
     { title: "Use second slot for reviewer", value: "useSecondSlot", description: "Strata parallel=2 keeps chat cache in slot 0" },
+    { title: "Engine enabled", value: "engineEnabled", description: "run reviews on the plugin's own llama-server" },
+    { title: "Engine thinking", value: "engineThinking", description: "emit reasoning via chat_template_kwargs.enable_thinking" },
+    { title: "Engine backend", value: "engineBackend", description: "cpu (default), cuda, vulkan" },
+    { title: "Engine binary dir", value: "engineBinaryDir", description: "where llama-server is downloaded" },
+    { title: "Engine models dir", value: "engineModelsDir", description: "where GGUF models are downloaded" },
+    { title: "Engine model", value: "engineModel", description: "preset, HF repo+file, or local path" },
+    { title: "Engine port", value: "enginePort", description: "local port for llama-server" },
+    { title: "Engine context size", value: "engineContextSize", description: "reviewer context window" },
   ]);
   if (!param) return;
 
@@ -227,6 +235,67 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     ]);
     if (value === undefined) return;
     next = { ...current, useSecondSlotForReviewer: value };
+  } else if (param === "engineEnabled") {
+    const value = await select("Engine enabled", [
+      { title: "Yes", value: true, description: "reviews run on the plugin's own llama-server" },
+      { title: "No", value: false, description: "reviews run through ctx.generate.text" },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, engineEnabled: value };
+  } else if (param === "engineThinking") {
+    const value = await select("Engine thinking", [
+      { title: "Yes", value: true, description: "emit reasoning via chat_template_kwargs.enable_thinking" },
+      { title: "No", value: false, description: "thinking off — the strict+fast default for reviews" },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, engineThinking: value };
+  } else if (param === "engineBackend") {
+    const value = (await select("Engine backend", [
+      { title: "cpu", value: "cpu", description: "CPU only (default)" },
+      { title: "cuda", value: "cuda", description: "NVIDIA GPU" },
+      { title: "vulkan", value: "vulkan", description: "Vulkan GPU" },
+    ])) as EngineBackend;
+    if (!value) return;
+    next = { ...current, engineBackend: value };
+  } else if (param === "engineBinaryDir") {
+    const dir = await prompt("Engine binary dir", "<plugin>/engine/bin");
+    if (dir === undefined) return;
+    next = { ...current, engineBinaryDir: dir };
+  } else if (param === "engineModelsDir") {
+    const dir = await prompt("Engine models dir", "<plugin>/engine/models");
+    if (dir === undefined) return;
+    next = { ...current, engineModelsDir: dir };
+  } else if (param === "engineModel") {
+    const choice = await select("Engine model", [
+      ...ENGINE_PRESETS.map((p) => ({ title: p.label, value: p.id, description: p.blurb })),
+      { title: "Custom HF repo+file", value: "custom-hf", description: "download a GGUF from any HF repo" },
+      { title: "Local path", value: "local-path", description: "use a GGUF already on disk" },
+    ]);
+    if (!choice) return;
+    if (choice === "custom-hf") {
+      const repo = await prompt("HF repo", "owner/model");
+      const file = await prompt("GGUF file", "model.gguf");
+      if (!repo || !file) return;
+      next = { ...current, engineModel: { kind: "hf", repo, file } };
+    } else if (choice === "local-path") {
+      const pathValue = await prompt("Local GGUF path", "");
+      if (!pathValue) return;
+      next = { ...current, engineModel: { kind: "path", path: pathValue } };
+    } else {
+      next = { ...current, engineModel: { kind: "preset", presetId: choice } };
+    }
+  } else if (param === "enginePort") {
+    const raw = await prompt("Engine port", String(current.enginePort));
+    if (raw === undefined) return;
+    const port = Number(raw);
+    if (!Number.isFinite(port) || port <= 0) return;
+    next = { ...current, enginePort: port };
+  } else if (param === "engineContextSize") {
+    const raw = await prompt("Engine context size", String(current.engineContextSize));
+    if (raw === undefined) return;
+    const size = Number(raw);
+    if (!Number.isFinite(size) || size <= 0) return;
+    next = { ...current, engineContextSize: size };
   }
 
   saveSettings(next);

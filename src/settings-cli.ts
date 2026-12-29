@@ -1,5 +1,5 @@
 import * as readline from "node:readline";
-import { loadSettings, saveSettings, type VariantMode, type ReviewScope } from "./settings.js";
+import { loadSettings, saveSettings, ENGINE_PRESETS, type VariantMode, type ReviewScope, type EngineBackend } from "./settings.js";
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
@@ -37,6 +37,14 @@ async function main(): Promise<void> {
       { label: "Review scope", value: "reviewScope" },
       { label: "Allow in-project edits", value: "allowInProjectEdits" },
       { label: "Use second slot for reviewer", value: "useSecondSlot" },
+      { label: "Engine enabled", value: "engineEnabled" },
+      { label: "Engine thinking", value: "engineThinking" },
+      { label: "Engine backend", value: "engineBackend" },
+      { label: "Engine binary dir", value: "engineBinaryDir" },
+      { label: "Engine models dir", value: "engineModelsDir" },
+      { label: "Engine model", value: "engineModel" },
+      { label: "Engine port", value: "enginePort" },
+      { label: "Engine context size", value: "engineContextSize" },
       { label: "Done", value: "done" },
     ]);
     if (!param || param === "done") break;
@@ -144,6 +152,63 @@ async function main(): Promise<void> {
       ]);
       if (value === undefined) continue;
       next = { ...current, useSecondSlotForReviewer: value };
+    } else if (param === "engineEnabled") {
+      const value = await pick("Engine enabled", [
+        { label: "Yes", value: true },
+        { label: "No", value: false },
+      ]);
+      if (value === undefined) continue;
+      next = { ...current, engineEnabled: value };
+    } else if (param === "engineThinking") {
+      const value = await pick("Engine thinking", [
+        { label: "Yes", value: true },
+        { label: "No", value: false },
+      ]);
+      if (value === undefined) continue;
+      next = { ...current, engineThinking: value };
+    } else if (param === "engineBackend") {
+      const value = (await pick("Engine backend", [
+        { label: "cpu (default)", value: "cpu" },
+        { label: "cuda", value: "cuda" },
+        { label: "vulkan", value: "vulkan" },
+      ])) as EngineBackend;
+      if (!value) continue;
+      next = { ...current, engineBackend: value };
+    } else if (param === "engineBinaryDir") {
+      const dir = await ask("Engine binary dir (empty = <plugin>/engine/bin): ");
+      next = { ...current, engineBinaryDir: dir };
+    } else if (param === "engineModelsDir") {
+      const dir = await ask("Engine models dir (empty = <plugin>/engine/models): ");
+      next = { ...current, engineModelsDir: dir };
+    } else if (param === "engineModel") {
+      const choice = await pick("Engine model", [
+        ...ENGINE_PRESETS.map((p) => ({ label: p.label, value: p.id })),
+        { label: "Custom HF repo+file", value: "custom-hf" },
+        { label: "Local path", value: "local-path" },
+      ]);
+      if (!choice) continue;
+      if (choice === "custom-hf") {
+        const repo = await ask("HF repo (owner/model): ");
+        const file = await ask("GGUF file: ");
+        if (!repo || !file) continue;
+        next = { ...current, engineModel: { kind: "hf", repo, file } };
+      } else if (choice === "local-path") {
+        const pathValue = await ask("Local GGUF path: ");
+        if (!pathValue) continue;
+        next = { ...current, engineModel: { kind: "path", path: pathValue } };
+      } else {
+        next = { ...current, engineModel: { kind: "preset", presetId: choice } };
+      }
+    } else if (param === "enginePort") {
+      const raw = await ask(`Engine port (current ${current.enginePort}): `);
+      const port = Number(raw);
+      if (!Number.isFinite(port) || port <= 0) continue;
+      next = { ...current, enginePort: port };
+    } else if (param === "engineContextSize") {
+      const raw = await ask(`Engine context size (current ${current.engineContextSize}): `);
+      const size = Number(raw);
+      if (!Number.isFinite(size) || size <= 0) continue;
+      next = { ...current, engineContextSize: size };
     }
 
     saveSettings(next);

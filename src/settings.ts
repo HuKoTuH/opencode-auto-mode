@@ -1,9 +1,62 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export type ModelMode = "inherit" | "explicit" | "builtin";
 export type VariantMode = "inherit" | "low" | "off" | "custom";
 export type ReviewScope = "all" | "prompts";
+export type EngineBackend = "cpu" | "cuda" | "vulkan";
+
+/** How the engine resolves its GGUF: a shipped preset, an HF repo+file, or a local path. */
+export type EngineModelChoice =
+  | { kind: "preset"; presetId: string }
+  | { kind: "hf"; repo: string; file: string }
+  | { kind: "path"; path: string };
+
+export interface EnginePreset {
+  id: string;
+  label: string;
+  repo: string;
+  /** GGUF filename inside the HF repo. */
+  file: string;
+  sizeGb: number;
+  blurb: string;
+}
+
+export const ENGINE_PRESETS: EnginePreset[] = [
+  {
+    id: "defiant-fable-q4-km-mtp",
+    label: "Defiant Fable 9B Q4_K_M MTP (recommended)",
+    repo: "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF",
+    file: "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q4_K_M.gguf",
+    sizeGb: 6.5,
+    blurb: "640 ARC-C — beats Qwen3.5-27B; MTP + NEO imatrix; heretic (6/100 refusals).",
+  },
+  {
+    id: "defiant-fable-4b-q4-km",
+    label: "Qwen3.5-4B Claude-OS Heretic Q4_K_M (fast)",
+    repo: "mradermacher/Qwen3.5-4B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING-GGUF",
+    file: "Qwen3.5-4B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING.Q4_K_M.gguf",
+    sizeGb: 2.7,
+    blurb: "DavidAU Claude-4.6-OS heretic thinking at 4B; the speed/quality middle ground on CPU.",
+  },
+  {
+    id: "defiant-fable-2b-q4-km",
+    label: "Qwen3.5-2B Claude-OS Heretic Q4_K_M (fastest)",
+    repo: "mradermacher/Qwen3.5-2B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING-GGUF",
+    file: "Qwen3.5-2B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING.Q4_K_M.gguf",
+    sizeGb: 1.3,
+    blurb: "Same Claude-OS heretic family at 2B; lightest full-strength option for slow CPUs.",
+  },
+  {
+    id: "zero-coder-0-8b-q4-km",
+    label: "Qwen3-Zero-Coder-Reasoning 0.8B Q4_K_M imat (tiny)",
+    repo: "DavidAU/Qwen3-Zero-Coder-Reasoning-V2-0.8B-NEO-EX-GGUF",
+    file: "Qwen3-Zro-Cdr-Reason-V2-0.8B-NEO-EX-D_AU-Q4_K_M-imat.gguf",
+    sizeGb: 0.5,
+    blurb: "DavidAU Qwen3-Zero-Coder reasoning 0.8B, NEO imatrix Q4_K_M; 528 MB, fastest of all.",
+  },
+];
 
 // Built-in reviewer model, researched for this role: a MoE with ~3B active
 // parameters is the sweet spot on CPU — active params decide CPU speed, and
@@ -49,6 +102,22 @@ export interface AutoModeSettings {
   reviewScope: ReviewScope;
   /** In-project edit/write auto-allow (demoted to review in read-only mode). */
   allowInProjectEdits: boolean;
+  /** Run reviews on the plugin's own llama-server instead of ctx.generate.text. */
+  engineEnabled: boolean;
+  /** Emit the reviewer's reasoning via chat_template_kwargs.enable_thinking; false = thinking off, the strict+fast default for reviews. */
+  engineThinking: boolean;
+  /** llama.cpp build to download: cpu (default), cuda, or vulkan. */
+  engineBackend: EngineBackend;
+  /** Directory for the llama-server binary. Empty = <plugin>/engine/bin. */
+  engineBinaryDir: string;
+  /** Directory for downloaded GGUF models. Empty = <plugin>/engine/models. */
+  engineModelsDir: string;
+  /** Which GGUF the engine serves. */
+  engineModel: EngineModelChoice;
+  /** Local port for llama-server. */
+  enginePort: number;
+  /** Context window for the reviewer (review prompts are short). */
+  engineContextSize: number;
 }
 
 export const DEFAULT_SETTINGS: AutoModeSettings = {
@@ -63,6 +132,14 @@ export const DEFAULT_SETTINGS: AutoModeSettings = {
   maxTotalDenials: 20,
   reviewScope: "all",
   allowInProjectEdits: true,
+  engineEnabled: false,
+  engineThinking: false,
+  engineBackend: "cpu",
+  engineBinaryDir: "",
+  engineModelsDir: "",
+  engineModel: { kind: "preset", presetId: "defiant-fable-q4-km-mtp" },
+  enginePort: 8123,
+  engineContextSize: 8192,
 };
 
 // Settings live in the plugin's own directory, not in the global config:
@@ -70,10 +147,15 @@ export const DEFAULT_SETTINGS: AutoModeSettings = {
 // Keeping them out of opencode.jsonc avoids the permission gate that blocks
 // agent edits to the global config.
 const SETTINGS_FILE = new URL("../auto-mode-settings.json", import.meta.url);
+// fileURLToPath, not URL.pathname: on Windows pathname keeps a leading "/"
+// ("/C:/..."), which node:fs resolves against the current drive root
+// instead of the plugin directory — mkdirSync/write then fail (ENOENT) and
+// settings are silently never persisted.
+const SETTINGS_PATH = fileURLToPath(SETTINGS_FILE);
 
 export function loadSettings(): AutoModeSettings {
   try {
-    const raw = fs.readFileSync(SETTINGS_FILE, "utf8");
+    const raw = fs.readFileSync(SETTINGS_PATH, "utf8");
     const parsed = JSON.parse(raw) as Partial<AutoModeSettings>;
     return { ...DEFAULT_SETTINGS, ...parsed };
   } catch {
@@ -83,8 +165,8 @@ export function loadSettings(): AutoModeSettings {
 
 export function saveSettings(settings: AutoModeSettings): void {
   try {
-    fs.mkdirSync(path.dirname(SETTINGS_FILE.pathname), { recursive: true });
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2) + "\n");
+    fs.mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true });
+    fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2) + "\n");
   } catch {
     // best effort — the server falls back to DEFAULT_SETTINGS
   }
