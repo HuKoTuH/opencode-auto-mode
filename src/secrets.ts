@@ -20,11 +20,12 @@
  * Conservative by design: a sensitive path anywhere in a non-metadata
  * command blocks (`git commit -m "add .env"` too) — the toggle is the
  * escape hatch. Chains, wrappers and substitutions all arrive through the
- * Step 3 normalizer (src/normalize.ts) — the ONE split path shared with the
- * catastrophic floor: `git status && cat .env`, `bash -c "cat .env"` and
- * `echo $(cat .env)` are all split into matchable segments.
+ * Step 3 normalizer via src/shell-text.ts — the ONE split path shared with
+ * the catastrophic floor: `git status && cat .env`, `bash -c "cat .env"`
+ * and `echo $(cat .env)` are all split into matchable segments.
  */
-import { normalizeCommand } from "./normalize.js";
+import * as os from "node:os";
+import { normalizePath, redirectTargets, segmentsOf, stripQuotes } from "./shell-text.js";
 
 export interface SecretRequest {
   /** Permission action: shell / read / edit / write / task / … */
@@ -60,44 +61,8 @@ export type SecretRuleId =
 const NO: SecretVerdict = { block: false, ruleId: "", reason: "" };
 
 // ---------------------------------------------------------------------------
-// Text helpers (mirror catastrophic.ts — pure string logic, platform-agnostic)
+// Quoted bodies (guard-specific; the shared text scans live in shell-text.ts)
 // ---------------------------------------------------------------------------
-
-/** Unify separators and drop a trailing slash, so compares are shape-insensitive. */
-function normalizePath(target: string): string {
-  const t = target.replace(/\\/g, "/");
-  return t.length > 1 ? t.replace(/\/+$/, "") : t;
-}
-
-/** Strip one layer of matching surrounding quotes. */
-function stripQuotes(raw: string): string {
-  if (raw.length >= 2) {
-    const first = raw[0];
-    const last = raw[raw.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return raw.slice(1, -1);
-  }
-  return raw;
-}
-
-/**
- * Sub-commands of a command — the Step 3 normalizer (src/normalize.ts) is
- * the ONE split path shared with the catastrophic floor: wrappers peeled,
- * chains and substitutions split, outer quotes stripped, bounded + fail-open.
- */
-function segmentsOf(command: string): string[] {
-  return normalizeCommand(command).segments;
-}
-
-/** Redirect targets: `> file`, `>> file`, quoted forms. `2>&1`-style fd redirects are skipped. */
-function redirectTargets(command: string): string[] {
-  const out: string[] = [];
-  const re = />>?\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(command)) !== null && out.length < 50) {
-    out.push(stripQuotes(match[1]));
-  }
-  return out;
-}
 
 /** Quoted strings in a segment (one level): `bash -c "cat .env"`, `open('.env')`. */
 function quotedStrings(segment: string): string[] {
@@ -108,6 +73,19 @@ function quotedStrings(segment: string): string[] {
     out.push(match[2]);
   }
   return out;
+}
+
+/**
+ * True when a normalized path sits under the user's home: a `~` form or an
+ * absolute path rooted at homedir. The credential-DIR rules (.claude,
+ * .config/opencode) mean the HOME dirs — a project's `.claude/commands/`
+ * (Claude-Code-compat repos) is not one (PR #8 review). Extension and
+ * file-name rules stay global.
+ */
+function isUnderHome(t: string): boolean {
+  if (t === "~" || t.startsWith("~/")) return true;
+  const home = normalizePath(os.homedir());
+  return home.length > 1 && (t === home || t.startsWith(`${home}/`));
 }
 
 // ---------------------------------------------------------------------------
@@ -145,13 +123,15 @@ function isSensitivePath(target: string): SecretHit | undefined {
   if (hasSegment(".aws") && baseLower === "credentials") {
     return { ruleId: "secret.aws-credentials", label: "aws credentials" };
   }
-  // OpenCode / Claude credential dirs + their standalone stores.
-  if (hasSegment(".claude") || baseLower === ".claude.json") {
+  // OpenCode / Claude credential dirs — the HOME dirs (~/.claude, a home-
+  // spelled .claude); a project's .claude/ compat dir is not one.
+  if ((hasSegment(".claude") || baseLower === ".claude.json") && isUnderHome(t)) {
     return { ruleId: "secret.claude", label: "claude credential dir" };
   }
-  // ~/.config/opencode/… (auth/config for the host), or OpenCode's auth.json store name.
+  // ~/.config/opencode/… (auth/config for the host) — also home-anchored —
+  // or OpenCode's auth.json store name, which stays global.
   const configOpencode = lower.some((s, i) => s === ".config" && lower[i + 1] === "opencode");
-  if (configOpencode || baseLower === "auth.json") {
+  if ((configOpencode && isUnderHome(t)) || baseLower === "auth.json") {
     return { ruleId: "secret.opencode", label: "opencode credential dir" };
   }
   // Key/cert formats by extension.

@@ -14,8 +14,8 @@
  * a depth cap (8), a length cap (4096 chars) and a segment cap (256). On
  * pathological input — unbalanced quotes, unbalanced `$( )`/backticks,
  * runaway nesting — the raw command comes back as a single segment with
- * `substitutions: true` (the LLM backstop still sees it). Never throws,
- * never hangs, fully deterministic.
+ * `substitutions: true` and `failOpen: true` (the LLM backstop still sees
+ * it). Never throws, never hangs, fully deterministic.
  */
 
 export interface NormalizedCommand {
@@ -25,6 +25,14 @@ export interface NormalizedCommand {
   substitutions: boolean;
   /** Wrapper heads seen while unwrapping (bash, sh, zsh, python, python3, node, cmd, powershell, pwsh) — deduped, first-seen order. Step 4's explain carries these (explain.wrappers). */
   wrappers: string[];
+  /**
+   * True when the normalizer GAVE UP (pathological input: unbalanced
+   * quote/`$( )`/backtick, the length cap) and the raw command came back as
+   * one segment. NOT the same as "one segment with substitutions": a dynamic
+   * word (`rm -rf $TARGET`) normalizes SUCCESSFULLY into that shape too —
+   * the guards still see it. Step 4's explain flags failOpen rows only.
+   */
+  failOpen: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -69,7 +77,7 @@ interface Piece {
  */
 export function normalizeCommand(cmd: string): NormalizedCommand {
   if (typeof cmd !== "string" || cmd.trim().length === 0) {
-    return { segments: [], substitutions: false, wrappers: [] };
+    return { segments: [], substitutions: false, wrappers: [], failOpen: false };
   }
   if (cmd.length > MAX_LENGTH) return failOpen(cmd, []);
 
@@ -82,11 +90,16 @@ export function normalizeCommand(cmd: string): NormalizedCommand {
     // segment with substitutions set, so the LLM backstop still sees it.
     return failOpen(cmd, state.wrappers);
   }
-  return { segments: state.segments, substitutions: state.substitutions, wrappers: state.wrappers };
+  return {
+    segments: state.segments,
+    substitutions: state.substitutions,
+    wrappers: state.wrappers,
+    failOpen: false,
+  };
 }
 
 function failOpen(cmd: string, wrappers: string[]): NormalizedCommand {
-  return { segments: [cmd], substitutions: true, wrappers };
+  return { segments: [cmd], substitutions: true, wrappers, failOpen: true };
 }
 
 // ---------------------------------------------------------------------------

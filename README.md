@@ -100,9 +100,10 @@ the next restart; the menu says so.
   it off for tasks that legitimately need credentials; the policy still
   mentions secrets and the reviewer still weighs them.
 - **Safety level** (standard / strict / paranoid, default **standard**) —
-  `standard` keeps ASK; `strict` collapses ASK to DENY and fails closed on
-  unparseable commands; `paranoid` adds maximal conservatism to the reviewer
-  prompt. The deterministic guards below are unaffected by the level.
+  `standard` keeps ASK; `strict` collapses ASK→DENY (fails closed on asking —
+  dynamic/unparseable commands still ride on the LLM verdict); `paranoid`
+  adds maximal conservatism to the reviewer prompt. The deterministic guards
+  below are unaffected by the level.
 - **Engine**: enabled, thinking, backend, binary/models dirs, model preset,
   port, context size (see [Engine](#engine-bundled-llamacpp-reviewer)).
 
@@ -245,8 +246,9 @@ only review evaluations whose computed effect is already `ask` — the
 lower-cost behavior.
 
 Repeated denials escalate to you as a backstop (3 in a row or 20 total per
-session, for both tier-2 and reviewer DENY decisions). Approvals and
-escalations reset the consecutive count.
+session — one counting rule for every denial path: catastrophic floor, secret
+guard, tier auto-deny and reviewer DENY). Approvals and escalations reset the
+consecutive count.
 
 Tool outputs are also screened for prompt-injection patterns (`ignore
 previous instructions`, `curl … | bash`, credential exfiltration); matches

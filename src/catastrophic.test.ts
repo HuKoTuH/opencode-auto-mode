@@ -146,9 +146,14 @@ describe("catastrophic.disk", () => {
     }
   });
 
-  it("does not deny device reads or ordinary chmod", () => {
+  it("does not deny device reads, harmless sinks or ordinary chmod", () => {
     for (const command of [
       "dd if=/dev/zero of=/tmp/img bs=1M",
+      // /dev/null and /dev/zero are harmless sinks, not raw-device writes.
+      "dd of=/dev/null",
+      "dd of=/dev/zero bs=1M",
+      'dd of="/dev/null"',
+      "dd if=/dev/zero of=/dev/null bs=1M count=0",
       "ls /dev/sda",
       "chmod 777 build",
       "chmod -R 755 src",

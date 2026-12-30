@@ -124,6 +124,7 @@ describe("buildExplain", () => {
     const norm = normalizeCommand('rm -rf / "oops'); // unbalanced quote -> fail open
     assert.equal(norm.segments.length, 1);
     assert.equal(norm.substitutions, true);
+    assert.equal(norm.failOpen, true);
 
     const llm = buildExplain({ rule: "llm:deny", normalization: norm, llmDecided: true });
     assert.deepEqual(llm.facts, [FAIL_OPEN_FACT]);
@@ -141,6 +142,18 @@ describe("buildExplain", () => {
     assert.equal(guard.segment, 'rm -rf / "oops');
   });
 
+  it("an LLM row that normalized successfully carries an EMPTY facts array — the shape alone is not the flag", () => {
+    // `rm -rf $TARGET`: one segment + substitutions, but the normalizer kept
+    // up (failOpen false) — PR #8 review: the shape was never the signal.
+    const norm = normalizeCommand("rm -rf $TARGET");
+    assert.equal(norm.failOpen, false);
+
+    const llm = buildExplain({ rule: "llm:deny", normalization: norm, llmDecided: true });
+    assert.deepEqual(llm.facts, []);
+    assert.equal(llm.substitutions, true);
+    assert.equal(llm.totalSegments, 1);
+  });
+
   it("a non-shell row (no normalization) carries the rule only", () => {
     assert.deepEqual(buildExplain({ rule: "catastrophic.outside-project" }), { rule: "catastrophic.outside-project" });
   });
@@ -154,5 +167,12 @@ describe("isFailOpen", () => {
     assert.equal(isFailOpen({ rule: "catastrophic.rm-root" }), false);
     assert.equal(isFailOpen(undefined), false);
     assert.equal(isFailOpen("because"), false);
+  });
+
+  it("a facts array is authoritative: empty facts on the legacy shape stay false", () => {
+    // Step 4+ rows always carry facts on llm rows — an empty array means the
+    // normalizer kept up, so the structural shape must NOT re-fire the flag.
+    assert.equal(isFailOpen({ rule: "llm:deny", facts: [], substitutions: true, totalSegments: 1 }), false);
+    assert.equal(isFailOpen({ rule: "llm:deny", facts: ["some other fact"] }), false);
   });
 });

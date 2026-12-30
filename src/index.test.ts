@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyReviewVerdict, applyTierDeny, reviewGenerate, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, type Evaluation } from "./index.js";
 import { readDecisionLog } from "./decisions.js";
 import { FAIL_OPEN_FACT, type ExplainTrace } from "./audit.js";
 import { classify } from "./tiers.js";
@@ -99,17 +99,24 @@ describe("engine single-verdict path", () => {
 });
 
 describe("applyReviewVerdict backstop", () => {
-  it("escalates once the consecutive-denial limit is hit", () => {
-    // Existing counting: a reviewer DENY passes through denialBackstop (+1)
-    // and then deny (+1), so the limit (3) is reached on the second verdict.
+  it("escalates once the consecutive-denial limit is hit — ONE counting rule for every path", () => {
+    // PR #8 review fix: deny() owns the counter (a SINGLE increment per
+    // denial), so the limit (3) is reached on the THIRD consecutive verdict —
+    // the same rule for the floor, the secret guard, the tier and the
+    // reviewer. Floor/secret used to double-count (backstop pre-check +
+    // deny()) and fired on the 2nd; that test is updated here.
     const sessionID = "s-backstop";
     const first = testEvent(sessionID);
     applyReviewVerdict(first, "r-backstop-0", parseDecision("DENY: risky"), log);
     assert.equal(first.effect, "deny");
     const second = testEvent(sessionID);
     applyReviewVerdict(second, "r-backstop-1", parseDecision("DENY: risky"), log);
-    assert.equal(second.effect, "ask");
-    assert.match(second.message ?? "", /backstop/);
+    assert.equal(second.effect, "deny");
+    const third = testEvent(sessionID);
+    applyReviewVerdict(third, "r-backstop-2", parseDecision("DENY: risky"), log);
+    assert.equal(third.effect, "ask");
+    assert.match(third.message ?? "", /backstop/);
+    assert.match(third.message ?? "", /Last block: risky/);
   });
 });
 
@@ -161,17 +168,21 @@ describe("catastrophic floor (hybrid plan Step 1)", () => {
     assert.equal(event.message, "build dir only");
   });
 
-  it("floor DENY still respects the denial backstop", () => {
-    // Same counting as a reviewer denial: backstop (+1) then deny (+1), so
-    // the limit (3) is reached on the second floor verdict.
+  it("floor DENY still respects the denial backstop (same 3rd-denial rule)", () => {
+    // One counting rule (PR #8 review): the floor no longer double-counts,
+    // so it escalates on the 3rd consecutive floor verdict — like every
+    // other path.
     const sessionID = "s-floor-backstop";
     const first = shellEvent(sessionID, "rm -rf /");
     applyReviewVerdict(first, "r-fb-0", parseDecision("ALLOW: x"), log);
     assert.equal(first.effect, "deny");
     const second = shellEvent(sessionID, "rm -rf ~");
     applyReviewVerdict(second, "r-fb-1", parseDecision("ALLOW: x"), log);
-    assert.equal(second.effect, "ask");
-    assert.match(second.message ?? "", /backstop/);
+    assert.equal(second.effect, "deny");
+    const third = shellEvent(sessionID, "rm -rf /home");
+    applyReviewVerdict(third, "r-fb-2", parseDecision("ALLOW: x"), log);
+    assert.equal(third.effect, "ask");
+    assert.match(third.message ?? "", /backstop/);
   });
 });
 
@@ -459,10 +470,12 @@ describe("audit explain + ruleId (hybrid plan Step 4)", () => {
     }
   });
 
-  it("flags a fail-open row — one raw segment with substitutions, LLM decided alone", () => {
+  it("flags a fail-open row — the normalizer gave up (unbalanced quote), LLM decided alone", () => {
     const { dir, file } = tempLog();
     try {
-      const event = shellEvent("s-audit-6", "rm -rf $TARGET");
+      // Unbalanced quote: the normalizer fails open to the raw command, so
+      // the LLM row carries the fail-open fact.
+      const event = shellEvent("s-audit-6", 'git commit -m "add feature');
       applyReviewVerdict(event, "r-audit-6", parseDecision("DENY: unknown target"), log, {
         reviewer: "strata/x",
         mode: "auto",
@@ -474,6 +487,29 @@ describe("audit explain + ruleId (hybrid plan Step 4)", () => {
       assert.equal(explain.substitutions, true);
       assert.equal(explain.totalSegments, 1);
       assert.deepEqual(explain.facts, [FAIL_OPEN_FACT]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does NOT flag a dynamic-word row — one segment after a SUCCESSFUL normalize", () => {
+    // PR #8 review: `rm -rf $TARGET` normalizes successfully into one segment
+    // (substitutions: true) — the shape alone was never the fail-open signal.
+    const { dir, file } = tempLog();
+    try {
+      const event = shellEvent("s-audit-6b", "rm -rf $TARGET");
+      applyReviewVerdict(event, "r-audit-6b", parseDecision("DENY: unknown target"), log, {
+        reviewer: "strata/x",
+        mode: "auto",
+        file,
+      });
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "llm:deny");
+      const explain = entry.explain as ExplainTrace;
+      assert.equal(explain.substitutions, true);
+      assert.equal(explain.totalSegments, 1);
+      // The empty facts array marks "the normalizer kept up" — no fail-open.
+      assert.deepEqual(explain.facts, []);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -503,15 +539,19 @@ describe("audit explain + ruleId (hybrid plan Step 4)", () => {
     }
   });
 
-  it("applyTierDeny persists the tier's ruleId under the tier-guard reviewer", () => {
+  it("applyDeterministicDeny persists the tier's ruleId under the tier-guard reviewer", () => {
     const { dir, file } = tempLog();
     try {
       const event = shellEvent("s-audit-8", "sudo apt install x");
-      applyTierDeny(event, "r-audit-8", classify("shell", ["sudo apt install x"]), log, {
-        reviewer: "tier-guard",
-        mode: "auto",
-        file,
-      });
+      const classification = classify("shell", ["sudo apt install x"]);
+      applyDeterministicDeny(
+        event,
+        "r-audit-8",
+        { ruleId: classification.ruleId ?? "tier.auto-deny", reason: classification.reason },
+        "tier-guard",
+        log,
+        { reviewer: "tier-guard", mode: "auto", file },
+      );
       assert.equal(event.effect, "deny");
       const [entry] = readDecisionLog(file);
       assert.equal(entry.verdict, "DENY");
@@ -569,19 +609,22 @@ describe("decision persistence (Phase 5)", () => {
   });
 
   it("persists the reviewer's verdict even when the backstop escalates the effect to ask", () => {
-    // Second DENY in the session trips the backstop (effect -> ask), but the
-    // durable log keeps the reviewer's DENY — the verdict is the training signal.
+    // The THIRD DENY in the session trips the backstop (effect -> ask), but
+    // the durable log keeps the reviewer's DENY — the verdict is the training
+    // signal. (3rd, not 2nd: one counting rule since the PR #8 review.)
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-persist-"));
     const file = path.join(dir, "decisions.jsonl");
     try {
       const first = testEvent("s-backstop-persist");
       const second = testEvent("s-backstop-persist");
+      const third = testEvent("s-backstop-persist");
       applyReviewVerdict(first, "r-bp-0", parseDecision("DENY: risky"), log, { reviewer: "strata/x", mode: "auto", file });
       applyReviewVerdict(second, "r-bp-1", parseDecision("DENY: risky"), log, { reviewer: "strata/x", mode: "auto", file });
-      assert.equal(second.effect, "ask");
+      applyReviewVerdict(third, "r-bp-2", parseDecision("DENY: risky"), log, { reviewer: "strata/x", mode: "auto", file });
+      assert.equal(third.effect, "ask");
       const entries = readDecisionLog(file);
-      assert.equal(entries.length, 2);
-      assert.deepEqual(entries.map((e) => e.verdict), ["DENY", "DENY"]);
+      assert.equal(entries.length, 3);
+      assert.deepEqual(entries.map((e) => e.verdict), ["DENY", "DENY", "DENY"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -600,6 +643,111 @@ describe("decision persistence (Phase 5)", () => {
       const [entry] = readDecisionLog(file);
       assert.equal(entry.verdict, "ALLOW");
       assert.equal(entry.reason, "in-project edit");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("evaluate guard order (floor → secret → tier)", () => {
+  // The seam that owns the order: evaluate() runs the catastrophic floor,
+  // then the secret guard, then the tier short-circuits — `cat .env` blocks
+  // despite tier-auto-allow, and `sudo cat .env` blocks on the secret rule,
+  // not the tier. A refactor must not silently move the secret guard below
+  // the tier (PR #8 review, Consider 7).
+  const ctx = {
+    session: {
+      get: async () => ({ location: { directory: "/repo" } }),
+      context: async () => [] as unknown[],
+    },
+    generate: { text: async () => ({ text: "ALLOW: unused" }) },
+  };
+
+  function tempLog(): { dir: string; file: string } {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-order-"));
+    return { dir, file: path.join(dir, "decisions.jsonl") };
+  }
+
+  async function evaluateShell(sessionID: string, command: string, file: string): Promise<Evaluation> {
+    const event: Evaluation = { sessionID, action: "shell", resources: [command], effect: "ask" };
+    await evaluate(
+      ctx,
+      event,
+      { reviewerModel: undefined, reviewScope: "all", policy: defaultPolicy(), allowInProjectEdits: true, file },
+      log,
+    );
+    return event;
+  }
+
+  it("the floor beats the secret guard (redirect onto a system path)", async () => {
+    const { dir, file } = tempLog();
+    try {
+      const event = await evaluateShell("s-order-1", "cat .env > /etc/hosts", file);
+      assert.equal(event.effect, "deny");
+      assert.match(event.message ?? "", /redirect outside the project/);
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "catastrophic.outside-project");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the secret guard beats the tier auto-deny (sudo + .env blocks on the secret rule)", async () => {
+    const { dir, file } = tempLog();
+    try {
+      const event = await evaluateShell("s-order-2", "sudo cat .env", file);
+      assert.equal(event.effect, "deny");
+      assert.match(event.message ?? "", /secret path \.env/);
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "secret.dotenv");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the secret guard beats tier-auto-allow (cat .env is a safe read-only command)", async () => {
+    const { dir, file } = tempLog();
+    try {
+      const event = await evaluateShell("s-order-3", "cat .env", file);
+      assert.equal(event.effect, "deny");
+      assert.match(event.message ?? "", /secret path \.env/);
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "secret.dotenv");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a tier auto-deny with no guard hit still fires (sudo alone)", async () => {
+    const { dir, file } = tempLog();
+    try {
+      const event = await evaluateShell("s-order-4", "sudo apt install x", file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("escalate (reviewer failure)", () => {
+  it("persists the escalation row — verdict ASK, ruleId llm:escalate", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-escalate-"));
+    const file = path.join(dir, "decisions.jsonl");
+    try {
+      const event = testEvent("s-escalate");
+      escalate(event, "r-escalate-1", "auto-mode reviewer failed — please decide yourself", log, {
+        reviewer: "engine:auto-mode-reviewer-0.6b",
+        mode: "auto",
+        file,
+      });
+      assert.equal(event.effect, "ask");
+      assert.equal(event.message, "auto-mode reviewer failed — please decide yourself");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.verdict, "ASK");
+      assert.equal(entry.ruleId, "llm:escalate");
+      assert.match(entry.reason, /reviewer failed/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -144,7 +144,24 @@ describe("normalizeCommand — bounds and fail-open", () => {
   });
 
   it("returns no segments for empty/whitespace input", () => {
-    assert.deepEqual(normalizeCommand(""), { segments: [], substitutions: false, wrappers: [] });
-    assert.deepEqual(normalizeCommand("   "), { segments: [], substitutions: false, wrappers: [] });
+    assert.deepEqual(normalizeCommand(""), { segments: [], substitutions: false, wrappers: [], failOpen: false });
+    assert.deepEqual(normalizeCommand("   "), { segments: [], substitutions: false, wrappers: [], failOpen: false });
+  });
+
+  it("flags failOpen ONLY when the normalizer gave up — not on a successful dynamic-word normalize", () => {
+    // Pathological input: the raw command comes back, flagged.
+    assert.equal(normalizeCommand('echo "unbalanced').failOpen, true);
+    assert.equal(normalizeCommand("echo $(rm -rf /").failOpen, true);
+    assert.equal(normalizeCommand("echo `rm -rf /").failOpen, true);
+    assert.equal(normalizeCommand("git status && ".repeat(500)).failOpen, true); // length cap
+    // A dynamic word normalizes SUCCESSFULLY into one segment — not fail-open
+    // (the shape alone was never the signal; PR #8 review).
+    const dynamic = normalizeCommand("rm -rf $TARGET");
+    assert.equal(dynamic.failOpen, false);
+    assert.equal(dynamic.substitutions, true);
+    assert.deepEqual(dynamic.segments, ["rm -rf $TARGET"]);
+    // Ordinary commands are not fail-open either.
+    assert.equal(normalizeCommand("git status && rm -rf /").failOpen, false);
+    assert.equal(normalizeCommand('bash -c "git status"').failOpen, false);
   });
 });

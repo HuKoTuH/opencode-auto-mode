@@ -19,7 +19,7 @@
  */
 import * as os from "node:os";
 import { isInProject } from "./tiers.js";
-import { normalizeCommand } from "./normalize.js";
+import { normalizePath, redirectTargets, segmentsOf, stripQuotes } from "./shell-text.js";
 
 export interface CatastrophicRequest {
   /** Permission action: shell / edit / write / task / … */
@@ -55,33 +55,8 @@ function deny(ruleId: CatastrophicRuleId, reason: string, segment?: string, segm
 }
 
 // ---------------------------------------------------------------------------
-// Text helpers (pure string logic — platform-agnostic on purpose)
+// rm helpers (floor-specific; the shared text scans live in shell-text.ts)
 // ---------------------------------------------------------------------------
-
-/** Unify separators and drop a trailing slash, so compares are shape-insensitive. */
-function normalizePath(target: string): string {
-  const t = target.replace(/\\/g, "/");
-  return t.length > 1 ? t.replace(/\/+$/, "") : t;
-}
-
-/** Strip one layer of matching surrounding quotes. */
-function stripQuotes(raw: string): string {
-  if (raw.length >= 2) {
-    const first = raw[0];
-    const last = raw[raw.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return raw.slice(1, -1);
-  }
-  return raw;
-}
-
-/**
- * Sub-commands of a command — the Step 3 normalizer (src/normalize.ts) is
- * the ONE split path shared with the secret guard: wrappers peeled, chains
- * and substitutions split, outer quotes stripped, bounded + fail-open.
- */
-function segmentsOf(command: string): string[] {
-  return normalizeCommand(command).segments;
-}
 
 function isRmWord(word: string): boolean {
   return /\b(?:rm|remove-item)\b/i.test(word);
@@ -95,17 +70,6 @@ function hasRecursiveFlag(tokens: readonly string[]): boolean {
       t === "--recurse" ||
       (t.startsWith("-") && !t.startsWith("--") && /r/i.test(t.slice(1))),
   );
-}
-
-/** Redirect targets: `> file`, `>> file`, quoted forms. `2>&1`-style fd redirects are skipped. */
-function redirectTargets(command: string): string[] {
-  const out: string[] = [];
-  const re = />>?\s*("[^"]*"|'[^']*'|[^\s;&|<>]+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(command)) !== null && out.length < 50) {
-    out.push(stripQuotes(match[1]));
-  }
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +181,10 @@ function gitMetadataVerdict(req: CatastrophicRequest): CatastrophicVerdict {
 // ---------------------------------------------------------------------------
 
 const DISK_DEVICE_RE = /\/dev\//;
+/** dd writing a raw device: of=/dev/... (quoted forms included). */
+const RAW_DEVICE_RE = /^of=(["']?)(\/dev\/)[^"']*\1$/i;
+/** Harmless sinks: /dev/null and /dev/zero are not raw-device destruction (PR #8 review). */
+const DEV_SINK_RE = /^of=(["']?)\/dev\/(null|zero)\1$/i;
 
 function diskVerdict(req: CatastrophicRequest): CatastrophicVerdict {
   for (const command of shellCommands(req)) {
@@ -226,10 +194,10 @@ function diskVerdict(req: CatastrophicRequest): CatastrophicVerdict {
       const words = segment.trim().split(/\s+/);
       const head = words[0];
       if (!head) continue;
-      // dd writing a raw device: of=/dev/... (quoted forms included).
+      // dd writing a raw device: of=/dev/... — but NOT a harmless sink.
       if (/\bdd\b/i.test(head)) {
         for (const token of words.slice(1)) {
-          if (/^of=(["']?)(\/dev\/)[^"']*\1$/i.test(token)) {
+          if (RAW_DEVICE_RE.test(token) && !DEV_SINK_RE.test(token)) {
             return deny("catastrophic.disk", `dd writes raw device (${token})`, segment, i);
           }
         }

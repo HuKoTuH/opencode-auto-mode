@@ -123,11 +123,12 @@ export interface ExplainTrace {
 }
 
 /**
- * The fail-open flag: the normalizer could not decompose the command (one raw
- * segment with substitutions), so the deterministic layer gave up — on an
- * LLM-decided row that means the LLM decided ALONE. Guard rows on the same
- * shape still decided deterministically (their explain fields tell that
- * story), so the fact is only attached to llm:* rows.
+ * The fail-open flag: the normalizer reported giving up (src/normalize.ts
+ * `failOpen` — pathological input, the raw command as one segment), so the
+ * deterministic layer saw only the raw command — on an LLM-decided row that
+ * means the LLM decided ALONE. Guard rows on the same shape still decided
+ * deterministically (their explain fields tell that story), so the fact is
+ * only attached to llm:* rows.
  */
 export const FAIL_OPEN_FACT = "normalizer fail-open — LLM decided alone";
 
@@ -158,22 +159,29 @@ export function buildExplain(opts: {
     if (norm.wrappers.length > 0) explain.wrappers = [...norm.wrappers];
     explain.substitutions = norm.substitutions;
     if (norm.segments.length > 0) explain.totalSegments = norm.segments.length;
-    // Fail-open flag: ONE raw segment with substitutions on an LLM-decided
-    // row — nothing to decompose, the LLM judged alone.
-    if (opts.llmDecided && norm.substitutions && norm.segments.length === 1) {
-      explain.facts = [FAIL_OPEN_FACT];
+    // Fail-open flag: the normalizer itself reports giving up (pathological
+    // input → one raw segment). The single-segment + substitutions SHAPE is
+    // NOT the signal — a dynamic word (`rm -rf $TARGET`) normalizes
+    // successfully into that shape too. LLM rows always carry a facts array
+    // (empty when the normalizer kept up), which is what lets isFailOpen
+    // tell them from legacy rows.
+    if (opts.llmDecided) {
+      explain.facts = norm.failOpen ? [FAIL_OPEN_FACT] : [];
     }
   }
   return explain;
 }
 
 /**
- * True when the row's explain trace marks a fail-open decision: either the
- * explicit fact (rows written by Step 4+) or the structural shape
- * (substitutions on a single raw segment — legacy/hand-written rows).
+ * True when the row's explain trace marks a fail-open decision. Rows written
+ * by Step 4+ always carry a facts array on llm rows — the explicit fact is
+ * the only signal there (an empty array means the normalizer kept up).
+ * LEGACY rows (no facts field) keep the structural shape check
+ * (substitutions on a single raw segment) — the best available signal from
+ * before the normalizer reported its own state.
  */
 export function isFailOpen(explain: unknown): boolean {
   if (!isPlainObject(explain)) return false;
-  if (Array.isArray(explain.facts) && (explain.facts as unknown[]).includes(FAIL_OPEN_FACT)) return true;
+  if (Array.isArray(explain.facts)) return (explain.facts as unknown[]).includes(FAIL_OPEN_FACT);
   return explain.substitutions === true && explain.totalSegments === 1;
 }

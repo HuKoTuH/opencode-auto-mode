@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import * as os from "node:os";
 import { secretVerdict, type SecretRequest } from "./secrets.js";
 
 function shell(command: string): SecretRequest {
@@ -135,7 +136,7 @@ describe("secret.id-rsa / secret.credentials", () => {
 });
 
 describe("secret.claude / secret.opencode", () => {
-  it("blocks the OpenCode/Claude credential dirs and their stores", () => {
+  it("blocks the HOME OpenCode/Claude credential dirs and their stores", () => {
     for (const command of [
       "cat ~/.claude/.credentials.json",
       "cat ~/.claude/settings.json",
@@ -151,6 +152,28 @@ describe("secret.claude / secret.opencode", () => {
     assert.equal(blocked(shell("cat ~/.claude.json")).ruleId, "secret.claude");
     assert.equal(blocked(shell("cat ~/.config/opencode/opencode.jsonc")).ruleId, "secret.opencode");
     assert.equal(blocked(shell("cat auth.json")).ruleId, "secret.opencode");
+  });
+
+  it("anchors the credential DIRS to homedir — the absolute home form still blocks", () => {
+    const home = os.homedir().replace(/\\/g, "/");
+    assert.equal(blocked(shell(`cat ${home}/.claude/settings.json`)).ruleId, "secret.claude");
+    assert.equal(blocked(shell(`cat ${home}/.config/opencode/opencode.jsonc`)).ruleId, "secret.opencode");
+  });
+
+  it("lets a project's .claude / .config dirs through (Claude-Code-compat repos)", () => {
+    // The plan means the HOME credential dirs, not a repo-local .claude/.
+    for (const command of [
+      "cat .claude/commands/deploy.md",
+      "cat .claude/settings.json",
+      "cat config/.claude/notes.md",
+      "cat .config/opencode/opencode.jsonc",
+    ]) {
+      assert.equal(secretVerdict(shell(command)).block, false, command);
+    }
+    // File tools too.
+    assert.equal(secretVerdict(fileTool("read", ".claude/commands/deploy.md")).block, false);
+    // The global rules still fire on the same paths' key-ish names.
+    assert.equal(blocked(shell("cat .claude/key.pem")).ruleId, "secret.pem");
   });
 });
 
