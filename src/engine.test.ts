@@ -73,6 +73,10 @@ function fakeDeps(files: Record<string, string>, overrides: Partial<EngineDeps> 
     download: async (url: string, dest: string) => {
       files[dest] = url;
     },
+    rename: (from: string, to: string) => {
+      files[to] = files[from] ?? "";
+      delete files[from];
+    },
     extract: async (_archive: string, destDir: string) => {
       // Simulate a successful extraction producing the binary, so the
       // post-extract existence check in ensureBinary passes.
@@ -118,6 +122,28 @@ describe("ensureModel", () => {
     };
     const deps = fakeDeps({});
     await assert.rejects(() => ensureModel(settings, deps.log, deps));
+  });
+  it("downloads to <target>.part and promotes it via rename (a partial never sits at the final path)", async () => {
+    const settings: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineModelsDir: "M",
+      engineModel: { kind: "preset", presetId: ENGINE_PRESETS[0].id },
+    };
+    const files: Record<string, string> = {};
+    const downloads: string[] = [];
+    const deps = fakeDeps(files, {
+      download: async (url: string, dest: string) => {
+        downloads.push(dest);
+        files[dest] = url;
+      },
+    });
+    const target = "M\\" + ENGINE_PRESETS[0].file;
+    const p = await ensureModel(settings, deps.log, deps);
+    assert.equal(p, target);
+    // The URL lands on the .part path; the rename promotes it to the target.
+    assert.deepEqual(downloads, [`${target}.part`]);
+    assert.ok(files[target]);
+    assert.equal(files[`${target}.part`], undefined);
   });
 });
 
@@ -241,6 +267,25 @@ describe("startEngine", () => {
       { role: "system", content: "You are a security reviewer" },
       { role: "user", content: "The agent requested permission for:" },
     ]);
+  });
+
+  it("passes the abort signal through to fetch", async () => {
+    const { deps } = recordingDeps({ "M\\m.gguf": "" });
+    const handle = await startEngine(engineSettings(), () => {}, deps);
+    const originalFetch = globalThis.fetch;
+    let seenSignal: AbortSignal | undefined;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      seenSignal = init?.signal ?? undefined;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ALLOW: x" } }] }));
+    }) as typeof fetch;
+    try {
+      const controller = new AbortController();
+      assert.equal(await handle.chat("BLOCK?", undefined, controller.signal), "ALLOW: x");
+      assert.equal(seenSignal, controller.signal);
+    } finally {
+      globalThis.fetch = originalFetch;
+      handle.stop();
+    }
   });
 });
 

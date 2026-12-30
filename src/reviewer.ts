@@ -99,11 +99,6 @@ On DENY, end the reason with: find a safer path and do not try to route around t
   );
 }
 
-export function buildReviewPrompt(req: PermissionRequest, policy?: ReviewPolicy, safetyLevel?: SafetyLevel): string {
-  const fallback: ReviewPolicy = policy ?? { trusted: [], blocks: [], exceptions: [] };
-  return buildStage2Prompt(req, fallback, safetyLevel);
-}
-
 export function parseStage1(text: string): "block" | "allow" {
   const first = text.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
   if (first.startsWith("block")) return "block";

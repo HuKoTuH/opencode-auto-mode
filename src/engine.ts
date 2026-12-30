@@ -76,6 +76,8 @@ export interface EngineDeps {
   existsSync: (p: string) => boolean;
   mkdirSync: (p: string, opts?: { recursive?: boolean }) => void;
   download: (url: string, dest: string) => Promise<void>;
+  /** Promote a finished download to its final path (rename-over-existing handled per platform). */
+  rename: (from: string, to: string) => void;
   extract: (archive: string, destDir: string) => Promise<void>;
   /** Start llama-server; the handle only needs kill(). */
   spawn: (exe: string, args: string[]) => { kill(): void };
@@ -94,6 +96,16 @@ const realDeps: EngineDeps = {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`download ${url} failed: ${res.status}`);
     await Bun.write(dest, res);
+  },
+  rename: (from, to) => {
+    try {
+      fs.renameSync(from, to);
+    } catch {
+      // Windows: renaming over an existing destination can fail (e.g. a stale
+      // partial file from before the .part convention); replace and retry once.
+      fs.rmSync(to, { force: true });
+      fs.renameSync(from, to);
+    }
   },
   extract: async (archive, destDir) => {
     // bsdtar (tar on Windows/macOS/Linux) handles both zip and tar.gz.
@@ -168,7 +180,13 @@ export async function ensureModel(
   }
   deps.mkdirSync(path.dirname(target), { recursive: true });
   log(`engine: downloading model ${path.basename(target)}`);
-  await deps.download(url, target);
+  // Download to <target>.part, then promote with a rename: an interrupted
+  // download leaves the .part file behind, so a truncated GGUF never sits at
+  // the final path where existsSync would accept it forever (llama-server
+  // fails to load it, and every retry pays the full health poll first).
+  const part = `${target}.part`;
+  await deps.download(url, part);
+  deps.rename(part, target);
   return target;
 }
 
@@ -178,8 +196,11 @@ export interface EngineHandle {
    * (src/reviewPrompt.ts): the engine review path sends system + user turns
    * in a single call; without it the prompt is user-only (smoke scripts and
    * the two-stage fallback, which predates the trained format).
+   * `signal` aborts the request — llama-server stops the generation when the
+   * client disconnects, so a timed-out review frees the server's single slot
+   * instead of leaving a zombie generation running behind it.
    */
-  chat(prompt: string, system?: string): Promise<string>;
+  chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string>;
   stop(): void;
 }
 
@@ -214,10 +235,11 @@ export async function startEngine(
   }
   log("engine: llama-server healthy");
   return {
-    async chat(prompt: string, system?: string): Promise<string> {
+    async chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string> {
       const res = await fetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
+        signal,
         body: JSON.stringify({
           // Trained single-verdict format: system + user turns
           // (src/reviewPrompt.ts). User-only prompts stay valid for the
