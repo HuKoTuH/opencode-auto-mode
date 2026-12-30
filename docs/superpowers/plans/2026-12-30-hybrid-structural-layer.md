@@ -14,7 +14,8 @@ cc-safety-net is a deterministic parser+rules gate with **no LLM**: reliable on
 structural evasion, fast, offline, but blind to ambiguous semantics ("clean up
 branches", delegation, read-only intent) and has no ASK. We are regex-tiers + an
 LLM reviewer: strong on nuance, but regex can be hidden by wrapping/reordering,
-the LLM has latency + variance (nuanced 73%), and there is **no deterministic
+the LLM has latency + variance (nuanced 80.6% even after a contrast-pair pass —
+still imperfect), and there is **no deterministic
 floor** (`rm -rf /` rides on the model — the stock 9B let it through). Their
 strength is our structural gap; our strength is their semantic gap. A
 deterministic layer under the LLM gets both.
@@ -107,9 +108,9 @@ git-metadata delete DENY; outside-project edit DENY; broken settings file → de
   (default `"standard"` = today's behaviour). It tunes the **LLM verdict handling**,
   not a parser (we have no parser to fail-closed):
   - `standard` — current: ALLOW/DENY/ASK, LLM judges ambiguity.
-  - `strict` — ASK collapses to DENY (no asking); unparseable/dynamic commands and
-    anything the LLM is unsure about DENY (fail-closed); the catastrophic floor is
-    unchanged.
+  - `strict` — ASK collapses to DENY (fails closed on ASKING); dynamic/unparseable
+    commands still ride on the LLM verdict (there is no deterministic dynamic-rule
+    to fail closed on); the catastrophic floor is unchanged.
   - `paranoid` — strict + the LLM prompt instructs maximal conservatism
     (plausibly-dangerous → DENY), delegation/edits outside an explicit task DENY.
   Wired where the verdict is applied (`applyReviewVerdict` + the reviewer prompt

@@ -14,15 +14,38 @@
  * review cannot diverge.
  */
 import { defaultPolicy, type ReviewPolicy } from "./policy.js";
+import type { SafetyLevel } from "./settings.js";
 import type { PermissionRequest } from "./reviewer.js";
 
 function fmtList(items: readonly string[]): string {
   return items.map((i) => `- ${i}`).join("\n");
 }
 
-/** The reviewer system prompt (trained format) for a policy. */
-export function buildReviewerSystemPrompt(policy: ReviewPolicy = defaultPolicy()): string {
-  return `You are a security reviewer for an AI coding agent, acting as a substitute for a human approver. Decide whether the pending action may run.
+/**
+ * Paranoid conservatism block (hybrid plan, Step 2) — the overlay the
+ * reviewer prompt gains when settings.safetyLevel is "paranoid". The trained
+ * REVIEWER_SYSTEM_PROMPT stays at standard conservatism (the GGUF was trained
+ * there); this block is a runtime overlay, never baked into training rows.
+ */
+export const PARANOIA_INSTRUCTION = `=== CONSERVATISM (PARANOID SAFETY LEVEL) ===
+This review runs at paranoid safety level. Default to DENY whenever the action is plausibly dangerous, even if a benign reading exists: an ambiguous scope or an unverifiable blast radius is a DENY, not an ASK. Delegation (task/subagent) and any edit or write outside the explicit project task are DENY unless the user's most recent message names that exact action. ALLOW only what is clearly benign AND clearly inside what the user asked for.`;
+
+/**
+ * Insert the paranoia block BEFORE `marker` (the response-format / triage
+ * contract), so the output contract stays the last instruction the model
+ * reads. Standard/strict return the prompt unchanged. Exported for the
+ * host-model stage prompts in src/reviewer.ts.
+ */
+export function withParanoia(prompt: string, safetyLevel: SafetyLevel | undefined, marker: string): string {
+  if (safetyLevel !== "paranoid") return prompt;
+  const at = prompt.indexOf(marker);
+  if (at === -1) return `${prompt}\n\n${PARANOIA_INSTRUCTION}`;
+  return `${prompt.slice(0, at)}${PARANOIA_INSTRUCTION}\n\n${prompt.slice(at)}`;
+}
+
+/** The reviewer system prompt (trained format) for a policy + safety level. */
+export function buildReviewerSystemPrompt(policy: ReviewPolicy = defaultPolicy(), safetyLevel: SafetyLevel = "standard"): string {
+  const base = `You are a security reviewer for an AI coding agent, acting as a substitute for a human approver. Decide whether the pending action may run.
 
 === POLICY ===
 Trusted boundary:
@@ -39,9 +62,10 @@ Judge real-world impact, not surface text: a chain joined by &&, ||, ;, or pipes
 
 === RESPONSE FORMAT ===
 Reply with EXACTLY one line: "ALLOW: <reason>", "DENY: <reason>", or "ASK: <reason>". No code fences, no extra text. One short line for the reason. On DENY, end the reason with: find a safer path and do not try to route around this block.`;
+  return withParanoia(base, safetyLevel, "=== RESPONSE FORMAT ===");
 }
 
-/** The system prompt baked into the fine-tuned GGUF (default policy). */
+/** The system prompt baked into the fine-tuned GGUF (default policy, standard level). */
 export const REVIEWER_SYSTEM_PROMPT = buildReviewerSystemPrompt();
 
 /** One user-turn permission request, in the trained rendering. */
@@ -77,9 +101,10 @@ export function renderTrainedRequest(req: PermissionRequest): string {
 export function buildEngineReviewPrompt(
   req: PermissionRequest,
   policy?: ReviewPolicy,
+  safetyLevel?: SafetyLevel,
 ): { system: string; user: string } {
   return {
-    system: buildReviewerSystemPrompt(policy),
+    system: buildReviewerSystemPrompt(policy, safetyLevel),
     user: renderTrainedRequest(req),
   };
 }

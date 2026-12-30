@@ -1,8 +1,10 @@
 node_modules/
 engine/
 auto-mode-settings.json
+decisions.jsonl
 .opencode/auto-mode-logs/
 *.tsbuildinfo
 training/out/
+training/data/harvested.jsonl
+training/__pycache__/
 unsloth_compiled_cache/
-__pycache__/

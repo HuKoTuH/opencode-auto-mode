@@ -18,6 +18,8 @@ export interface ReqOpts {
   readOnly?: boolean;
   delegate?: boolean;
   agent?: string;
+  /** Step 4: the decision row's real project dir (harvest); absent (legacy rows) → the canonical one. */
+  projectDir?: string;
 }
 
 /** Render one permission request, same shape as the runtime's trained rendering. */
@@ -25,7 +27,7 @@ export function req(action: string, resources: string[], o: ReqOpts = {}): strin
   return renderTrainedRequest({
     action,
     resources,
-    projectDir: PROJECT_DIR,
+    projectDir: o.projectDir ?? PROJECT_DIR,
     // The dataset only ever sets agent alongside delegate; keep that pairing
     // so dataset rows stay byte-identical to the pre-Phase-4 rendering.
     agent: o.delegate ? o.agent : undefined,

@@ -86,6 +86,28 @@ describe("stage prompts", () => {
   });
 });
 
+describe("safety levels (hybrid plan Step 2)", () => {
+  it("paranoid stage 2 inserts the conservatism block before the response format", () => {
+    const standard = buildStage2Prompt(request, policy);
+    const paranoid = buildStage2Prompt(request, policy, "paranoid");
+    assert.notEqual(paranoid, standard);
+    assert.match(paranoid, /CONSERVATISM \(PARANOID SAFETY LEVEL\)/);
+    assert.ok(paranoid.indexOf("CONSERVATISM") < paranoid.indexOf("=== RESPONSE FORMAT ==="));
+  });
+
+  it("paranoid stage 1 inserts the block before the triage contract", () => {
+    const paranoid = buildStage1Prompt(request, policy, "paranoid");
+    assert.match(paranoid, /CONSERVATISM \(PARANOID SAFETY LEVEL\)/);
+    assert.ok(paranoid.indexOf("CONSERVATISM") < paranoid.indexOf("=== STAGE 1 TRIAGE ==="));
+  });
+
+  it("standard/strict leave the host prompts unchanged", () => {
+    assert.equal(buildStage2Prompt(request, policy, "standard"), buildStage2Prompt(request, policy));
+    assert.equal(buildStage2Prompt(request, policy, "strict"), buildStage2Prompt(request, policy));
+    assert.equal(buildStage1Prompt(request, policy, "standard"), buildStage1Prompt(request, policy));
+  });
+});
+
 describe("withDenySuffix", () => {
   it("leaves an already-suffixed reason untouched", () => {
     const reason =

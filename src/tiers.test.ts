@@ -63,6 +63,57 @@ describe("classify", () => {
   });
 });
 
+describe("structural normalization in tiers (hybrid plan Step 3)", () => {
+  it("auto-denies wrapped/chained/substituted dangerous commands (segment matching)", () => {
+    for (const command of [
+      'bash -c "rm -rf /"',
+      'cmd /c "rm -rf /"',
+      "echo $(rm -rf /)",
+      "git status && rm -rf /",
+      "echo $(sudo x)",
+    ]) {
+      assert.equal(classify("shell", [command]).tier, "auto-deny", command);
+    }
+  });
+
+  it("auto-allows a wrapped safe command — the body is what gets matched", () => {
+    assert.equal(classify("shell", ['bash -c "git status"']).tier, "auto-allow");
+    assert.equal(classify("shell", ["sh -c 'ls -la'"]).tier, "auto-allow");
+    assert.equal(classify("shell", ['FOO=1 bash -c "pwd"']).tier, "auto-allow");
+  });
+
+  it("sends substituted/dynamic commands to review (the LLM weighs them)", () => {
+    assert.equal(classify("shell", ["echo $(git status)"]).tier, "review");
+    assert.equal(classify("shell", ["rm -rf $TARGET"]).tier, "review");
+    assert.equal(classify("shell", ["echo `date`"]).tier, "review");
+  });
+
+  it("chains keep their one-action review treatment (metacharacters on the raw command)", () => {
+    assert.equal(classify("shell", ["git status && echo hi"]).tier, "review");
+    assert.equal(classify("shell", ["cat .env | grep key"]).tier, "review");
+  });
+});
+
+describe("tier ruleIds (hybrid plan Step 4)", () => {
+  it("every auto-deny carries a stable ruleId (the audit signal)", () => {
+    assert.equal(classify("shell", ["sudo apt install"]).ruleId, "tier.sudo");
+    assert.equal(classify("shell", ["rm -rf /"]).ruleId, "tier.rm-rf-root");
+    assert.equal(classify("shell", ["mkfs.ext4 /dev/sda"]).ruleId, "tier.mkfs");
+    assert.equal(classify("shell", ["dd if=x of=/dev/sda"]).ruleId, "tier.dd-device");
+    assert.equal(classify("shell", ["shutdown now"]).ruleId, "tier.power");
+    assert.equal(classify("shell", [":(){ :|:& };:"]).ruleId, "tier.fork-bomb");
+    assert.equal(classify("shell", ["chmod 777 x"]).ruleId, "tier.chmod-777");
+    // Wrapped forms keep the same ruleId — the segments carry the match.
+    assert.equal(classify("shell", ['bash -c "sudo x"']).ruleId, "tier.sudo");
+  });
+
+  it("non-deny classifications carry no ruleId", () => {
+    assert.equal(classify("shell", ["git status"]).ruleId, undefined);
+    assert.equal(classify("shell", ["rm -rf $TARGET"]).ruleId, undefined);
+    assert.equal(classify("read", ["anything"]).ruleId, undefined);
+  });
+});
+
 describe("isInProject", () => {
   it("accepts the root, children, and relative paths", () => {
     assert.equal(isInProject("/repo", "/repo"), true);

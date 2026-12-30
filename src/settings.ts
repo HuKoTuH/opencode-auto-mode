@@ -6,6 +6,14 @@ export type ModelMode = "inherit" | "explicit" | "builtin";
 export type VariantMode = "inherit" | "low" | "off" | "custom";
 export type ReviewScope = "all" | "prompts";
 export type EngineBackend = "cpu" | "cuda" | "vulkan";
+/**
+ * LLM verdict-handling conservatism (hybrid plan, Step 2): "standard" keeps
+ * ALLOW/DENY/ASK (the LLM judges ambiguity), "strict" collapses ASK to DENY
+ * (fail-closed), "paranoid" is strict + maximal conservatism in the reviewer
+ * prompt (plausibly-dangerous -> DENY; delegation/edits outside an explicit
+ * task -> DENY). The catastrophic floor and the secret guard are unaffected.
+ */
+export type SafetyLevel = "standard" | "strict" | "paranoid";
 
 /** How the engine resolves its GGUF: a shipped preset, an HF repo+file, or a local path. */
 export type EngineModelChoice =
@@ -110,6 +118,16 @@ export interface AutoModeSettings {
   reviewScope: ReviewScope;
   /** In-project edit/write auto-allow (demoted to review in read-only mode). */
   allowInProjectEdits: boolean;
+  /**
+   * Toggle the deterministic secret path-guard (hybrid plan, Step 2): a hard
+   * block on content access to .env/keys/credentials, before the tiers and
+   * the LLM. `false` skips the guard — the policy still lists secrets as a
+   * block category and the LLM still weighs them, but nothing hard-blocks a
+   * task that legitimately needs .env/credentials with the local reviewer.
+   */
+  secretProtection: boolean;
+  /** LLM verdict-handling conservatism; "standard" is today's behaviour. */
+  safetyLevel: SafetyLevel;
   /** Run reviews on the plugin's own llama-server instead of ctx.generate.text. */
   engineEnabled: boolean;
   /** Emit the reviewer's reasoning via chat_template_kwargs.enable_thinking; false = thinking off, the strict+fast default for reviews. */
@@ -140,6 +158,8 @@ export const DEFAULT_SETTINGS: AutoModeSettings = {
   maxTotalDenials: 20,
   reviewScope: "all",
   allowInProjectEdits: true,
+  secretProtection: true,
+  safetyLevel: "standard",
   engineEnabled: false,
   engineThinking: false,
   engineBackend: "cpu",
@@ -161,14 +181,159 @@ const SETTINGS_FILE = new URL("../auto-mode-settings.json", import.meta.url);
 // settings are silently never persisted.
 const SETTINGS_PATH = fileURLToPath(SETTINGS_FILE);
 
-export function loadSettings(): AutoModeSettings {
+// ---------------------------------------------------------------------------
+// Degraded-state resilience (hybrid plan, Step 1)
+// ---------------------------------------------------------------------------
+// A settings file that is missing, malformed, or wrong-typed must never lock
+// the agent out (cc-safety-net: "broken config -> safe defaults, never denies
+// ordinary work"). loadSettingsDetailed reports the posture — "ready" when
+// the file loaded, "degraded" when built-in defaults are in use — and emits
+// ONE stderr warning naming the file + the reason. Degraded never weakens
+// DEFAULT_SETTINGS or the catastrophic floor (the floor reads no settings).
+
+export type SettingsPosture = "ready" | "degraded";
+
+export interface SettingsLoadOptions {
+  /** Test seam: alternate settings file. */
+  file?: string;
+  /** Test seam: warning sink. Defaults to stderr (console.error). */
+  warn?: (message: string) => void;
+}
+
+export interface SettingsLoadResult {
+  settings: AutoModeSettings;
+  /** "ready" = the file loaded; "degraded" = built-in defaults are in use. */
+  posture: SettingsPosture;
+  /** Why degraded (missing file / malformed JSON / invalid value). Absent when ready. */
+  reason?: string;
+}
+
+export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLoadResult {
+  const file = opts.file ?? SETTINGS_PATH;
+  const warn = opts.warn ?? ((message: string) => console.error(message));
+  const degraded = (reason: string): SettingsLoadResult => {
+    warn(`settings: ${file} — ${reason} — using built-in defaults`);
+    return { settings: { ...DEFAULT_SETTINGS }, posture: "degraded", reason };
+  };
+
+  let raw: string;
   try {
-    const raw = fs.readFileSync(SETTINGS_PATH, "utf8");
-    const parsed = JSON.parse(raw) as Partial<AutoModeSettings>;
-    return { ...DEFAULT_SETTINGS, ...parsed };
-  } catch {
-    return { ...DEFAULT_SETTINGS };
+    raw = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    return degraded(readFailureReason(err));
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return degraded(`malformed JSON (${err instanceof Error ? err.message : String(err)})`);
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return degraded(`top level is ${describeValue(parsed)}, expected an object`);
+  }
+
+  const invalid = findInvalidSetting(parsed as Record<string, unknown>);
+  if (invalid) return degraded(invalid);
+
+  return {
+    settings: { ...DEFAULT_SETTINGS, ...(parsed as Partial<AutoModeSettings>) },
+    posture: "ready",
+  };
+}
+
+export function loadSettings(): AutoModeSettings {
+  return loadSettingsDetailed().settings;
+}
+
+function readFailureReason(err: unknown): string {
+  const code = (err as { code?: string } | undefined)?.code;
+  if (code === "ENOENT") return "not found";
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isPlainObject(value: unknown): boolean {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isBoolean(value: unknown): boolean {
+  return typeof value === "boolean";
+}
+
+function isFiniteNumber(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isOneOf(value: unknown, allowed: readonly string[]): boolean {
+  return typeof value === "string" && allowed.includes(value);
+}
+
+function isString(value: unknown): boolean {
+  return typeof value === "string";
+}
+
+function checkEngineModel(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  const v = value as Record<string, unknown>;
+  if (v.kind === "preset") return isString(v.presetId);
+  if (v.kind === "hf") return isString(v.repo) && isString(v.file);
+  if (v.kind === "path") return isString(v.path);
+  return false;
+}
+
+function describeValue(value: unknown): string {
+  let text: string;
+  try {
+    text = JSON.stringify(value) ?? String(value);
+  } catch {
+    text = String(value);
+  }
+  return text.length > 60 ? `${text.slice(0, 60)}…` : text;
+}
+
+/**
+ * Per-key type checks. Exhaustive over AutoModeSettings (Record<keyof ...>)
+ * so a new settings key without a check is a compile error. Unknown keys in
+ * the file are passed through untouched (forward compat, like decisions.ts).
+ * One bad value degrades the WHOLE file to defaults — a half-loaded settings
+ * object is harder to reason about than a clean fallback.
+ */
+const SETTINGS_CHECKS: Record<keyof AutoModeSettings, { expected: string; ok: (value: unknown) => boolean }> = {
+  modelMode: { expected: '"inherit" | "explicit" | "builtin"', ok: (v) => isOneOf(v, ["inherit", "explicit", "builtin"]) },
+  model: { expected: '{ id: string, providerID: string }', ok: (v) => isPlainObject(v) && isString((v as Record<string, unknown>).id) && isString((v as Record<string, unknown>).providerID) },
+  useSecondSlotForReviewer: { expected: "boolean", ok: isBoolean },
+  variantMode: { expected: '"inherit" | "low" | "off" | "custom"', ok: (v) => isOneOf(v, ["inherit", "low", "off", "custom"]) },
+  variant: { expected: "string", ok: isString },
+  reviewTimeoutMs: { expected: "number", ok: isFiniteNumber },
+  maxReviewAttempts: { expected: "number", ok: isFiniteNumber },
+  retryDelayMs: { expected: "number", ok: isFiniteNumber },
+  contextTimeoutMs: { expected: "number", ok: isFiniteNumber },
+  maxConsecutiveDenials: { expected: "number", ok: isFiniteNumber },
+  maxTotalDenials: { expected: "number", ok: isFiniteNumber },
+  reviewScope: { expected: '"all" | "prompts"', ok: (v) => isOneOf(v, ["all", "prompts"]) },
+  allowInProjectEdits: { expected: "boolean", ok: isBoolean },
+  secretProtection: { expected: "boolean", ok: isBoolean },
+  safetyLevel: { expected: '"standard" | "strict" | "paranoid"', ok: (v) => isOneOf(v, ["standard", "strict", "paranoid"]) },
+  engineEnabled: { expected: "boolean", ok: isBoolean },
+  engineThinking: { expected: "boolean", ok: isBoolean },
+  engineBackend: { expected: '"cpu" | "cuda" | "vulkan"', ok: (v) => isOneOf(v, ["cpu", "cuda", "vulkan"]) },
+  engineBinaryDir: { expected: "string", ok: isString },
+  engineModelsDir: { expected: "string", ok: isString },
+  engineModel: { expected: "engine model choice (preset | hf | path)", ok: checkEngineModel },
+  enginePort: { expected: "number", ok: isFiniteNumber },
+  engineContextSize: { expected: "number", ok: isFiniteNumber },
+};
+
+function findInvalidSetting(parsed: Record<string, unknown>): string | undefined {
+  for (const [key, check] of Object.entries(SETTINGS_CHECKS)) {
+    const value = parsed[key];
+    if (value === undefined) continue;
+    if (!check.ok(value)) {
+      return `"${key}": expected ${check.expected}, got ${describeValue(value)}`;
+    }
+  }
+  return undefined;
 }
 
 export function saveSettings(settings: AutoModeSettings): void {
