@@ -1,0 +1,284 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { binaryAssetName, resolveBinaryDir, resolveModelPath, parseChatResponse } from "./engine.js";
+import { DEFAULT_SETTINGS, ENGINE_PRESETS, type AutoModeSettings } from "./settings.js";
+
+describe("binaryAssetName", () => {
+  it("maps win+cpu to the cpu zip", () => {
+    assert.equal(binaryAssetName("cpu", "win32", "x64"), "llama-b13368-bin-win-cpu-x64.zip");
+  });
+  it("maps win+cuda to the cuda zip", () => {
+    assert.equal(binaryAssetName("cuda", "win32", "x64"), "llama-b13368-bin-win-cuda-12.4-x64.zip");
+  });
+  it("maps linux+cpu to the ubuntu tar.gz", () => {
+    assert.equal(binaryAssetName("cpu", "linux", "x64"), "llama-b13368-bin-ubuntu-x64.tar.gz");
+  });
+  it("maps macos arm64 to the macos tar.gz", () => {
+    assert.equal(binaryAssetName("cpu", "darwin", "arm64"), "llama-b13368-bin-macos-arm64.tar.gz");
+  });
+  it("returns undefined for an unknown platform", () => {
+    assert.equal(binaryAssetName("cpu", "freebsd", "x64"), undefined);
+  });
+});
+
+describe("resolveModelPath", () => {
+  it("resolves a preset to a path under the models dir", () => {
+    const settings: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineModelsDir: "M:\\models",
+      engineModel: { kind: "preset", presetId: ENGINE_PRESETS[0].id },
+    };
+    assert.equal(resolveModelPath(settings), "M:\\models\\" + ENGINE_PRESETS[0].file);
+  });
+  it("resolves an hf choice to a path under the models dir", () => {
+    const settings: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineModelsDir: "M:\\models",
+      engineModel: { kind: "hf", repo: "a/b", file: "c.gguf" },
+    };
+    assert.equal(resolveModelPath(settings), "M:\\models\\c.gguf");
+  });
+  it("passes a path choice through unchanged", () => {
+    const settings: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineModel: { kind: "path", path: "X:\\d.gguf" },
+    };
+    assert.equal(resolveModelPath(settings), "X:\\d.gguf");
+  });
+  it("returns undefined for an unknown preset", () => {
+    const settings: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineModel: { kind: "preset", presetId: "nope" },
+    };
+    assert.equal(resolveModelPath(settings), undefined);
+  });
+});
+
+describe("parseChatResponse", () => {
+  it("extracts the first choice content", () => {
+    assert.equal(parseChatResponse({ choices: [{ message: { content: "ALLOW: x" } }] }), "ALLOW: x");
+  });
+  it("throws when there is no content", () => {
+    assert.throws(() => parseChatResponse({ choices: [] }));
+  });
+});
+
+import { ensureBinary, ensureModel, type EngineDeps } from "./engine.js";
+import * as path from "node:path";
+
+function fakeDeps(files: Record<string, string>, overrides: Partial<EngineDeps> = {}): EngineDeps {
+  return {
+    existsSync: (p: string) => files[p] !== undefined,
+    mkdirSync: () => {},
+    download: async (url: string, dest: string) => {
+      files[dest] = url;
+    },
+    extract: async (_archive: string, destDir: string) => {
+      // Simulate a successful extraction producing the binary, so the
+      // post-extract existence check in ensureBinary passes.
+      files[path.join(destDir, "llama-server.exe")] = "";
+    },
+    log: () => {},
+    spawn: () => ({ kill: () => {} }),
+    health: async () => {},
+    ...overrides,
+  };
+}
+
+describe("ensureBinary", () => {
+  it("downloads and extracts when the binary is missing", async () => {
+    const settings: AutoModeSettings = { ...DEFAULT_SETTINGS, engineBinaryDir: "B" };
+    const deps = fakeDeps({});
+    const p = await ensureBinary(settings, deps.log, deps);
+    assert.equal(p, "B\\llama-server.exe");
+  });
+  it("returns the existing path when present", async () => {
+    const settings: AutoModeSettings = { ...DEFAULT_SETTINGS, engineBinaryDir: "B" };
+    const deps = fakeDeps({ "B\\llama-server.exe": "" });
+    const p = await ensureBinary(settings, deps.log, deps);
+    assert.equal(p, "B\\llama-server.exe");
+  });
+});
+
+describe("ensureModel", () => {
+  it("downloads the preset GGUF when missing", async () => {
+    const settings: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineModelsDir: "M",
+      engineModel: { kind: "preset", presetId: ENGINE_PRESETS[0].id },
+    };
+    const deps = fakeDeps({});
+    const p = await ensureModel(settings, deps.log, deps);
+    assert.equal(p, "M\\" + ENGINE_PRESETS[0].file);
+  });
+  it("throws for an unknown preset", async () => {
+    const settings: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineModel: { kind: "preset", presetId: "nope" },
+    };
+    const deps = fakeDeps({});
+    await assert.rejects(() => ensureModel(settings, deps.log, deps));
+  });
+});
+
+import { startEngine, getEngine, stopEngine } from "./engine.js";
+
+function engineSettings(overrides: Partial<AutoModeSettings> = {}): AutoModeSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    engineBinaryDir: "B",
+    enginePort: 9999,
+    engineContextSize: 4096,
+    engineModelsDir: "M",
+    engineModel: { kind: "path", path: "M\\m.gguf" },
+    ...overrides,
+  };
+}
+
+/** Records what startEngine would spawn and how many times the handle was stopped. */
+function recordingDeps(files: Record<string, string>) {
+  const spawned: string[][] = [];
+  let stops = 0;
+  const deps = fakeDeps(files, {
+    spawn: (exe, args) => {
+      spawned.push([exe, ...args]);
+      return { kill: () => { stops++; } };
+    },
+    health: async () => {},
+  });
+  return { deps, spawned, stops: () => stops };
+}
+
+describe("resolveBinaryDir", () => {
+  it("defaults under the plugin root with a path node:fs can use", () => {
+    const dir = resolveBinaryDir({ ...DEFAULT_SETTINGS });
+    assert.equal(path.basename(dir), "bin");
+    assert.ok(path.isAbsolute(dir), dir);
+    // A leading separator means the URL pathname leaked into the path, which
+    // Windows resolves against the current drive root instead of the plugin.
+    if (process.platform === "win32") assert.ok(!dir.startsWith("\\"), dir);
+  });
+});
+
+describe("startEngine", () => {
+  it("spawns llama-server with the configured model, port, and context size", async () => {
+    const { deps, spawned, stops } = recordingDeps({ "M\\m.gguf": "" });
+    const handle = await startEngine(engineSettings(), () => {}, deps);
+    assert.deepEqual(spawned, [
+      [
+        "B\\llama-server.exe",
+        "-m", "M\\m.gguf",
+        "--host", "127.0.0.1",
+        "--port", "9999",
+        "-c", "4096",
+      ],
+    ]);
+    assert.equal(typeof handle.chat, "function");
+    assert.equal(typeof handle.stop, "function");
+    handle.stop();
+    assert.equal(stops(), 1);
+  });
+
+  it("offloads every layer to the GPU on non-cpu backends", async () => {
+    const { deps, spawned } = recordingDeps({ "M\\m.gguf": "" });
+    const handle = await startEngine(engineSettings({ engineBackend: "cuda" }), () => {}, deps);
+    assert.deepEqual(spawned[0].slice(-2), ["--n-gpu-layers", "99"]);
+    handle.stop();
+  });
+
+  it("sends chat_template_kwargs.enable_thinking reflecting the setting", async () => {
+    const chatBody = async (engineThinking: boolean): Promise<unknown> => {
+      const { deps } = recordingDeps({ "M\\m.gguf": "" });
+      const handle = await startEngine(engineSettings({ engineThinking }), () => {}, deps);
+      const originalFetch = globalThis.fetch;
+      let body: unknown;
+      globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+        body = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ALLOW: x" } }] }));
+      }) as typeof fetch;
+      try {
+        assert.equal(await handle.chat("BLOCK?"), "ALLOW: x");
+      } finally {
+        globalThis.fetch = originalFetch;
+        handle.stop();
+      }
+      return body;
+    };
+
+    assert.deepEqual(await chatBody(false), {
+      messages: [{ role: "user", content: "BLOCK?" }],
+      temperature: 0,
+      stream: false,
+      chat_template_kwargs: { enable_thinking: false },
+    });
+    assert.deepEqual(await chatBody(true), {
+      messages: [{ role: "user", content: "BLOCK?" }],
+      temperature: 0,
+      stream: false,
+      chat_template_kwargs: { enable_thinking: true },
+    });
+  });
+
+  it("sends a system turn when chat is given one (trained format)", async () => {
+    const { deps } = recordingDeps({ "M\\m.gguf": "" });
+    const handle = await startEngine(engineSettings(), () => {}, deps);
+    const originalFetch = globalThis.fetch;
+    let body: unknown;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: "DENY: direct push to main" } }] }));
+    }) as typeof fetch;
+    try {
+      assert.equal(
+        await handle.chat("The agent requested permission for:", "You are a security reviewer"),
+        "DENY: direct push to main",
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      handle.stop();
+    }
+    assert.deepEqual((body as { messages: unknown[] }).messages, [
+      { role: "system", content: "You are a security reviewer" },
+      { role: "user", content: "The agent requested permission for:" },
+    ]);
+  });
+});
+
+describe("getEngine", () => {
+  it("stays undefined while the engine is disabled", async () => {
+    assert.equal(await getEngine({ ...DEFAULT_SETTINGS }, () => {}), undefined);
+  });
+
+  it("starts the server only once when two reviews race the first call", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let spawns = 0;
+    const deps = fakeDeps({ "M\\m.gguf": "" }, {
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    const [a, b] = await Promise.all([
+      getEngine(settings, () => {}, deps),
+      getEngine(settings, () => {}, deps),
+    ]);
+    assert.equal(spawns, 1);
+    assert.equal(a, b);
+    await stopEngine();
+  });
+
+  it("retries the start after a failed one", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let healthCalls = 0;
+    const deps = fakeDeps({ "M\\m.gguf": "" }, {
+      health: async () => {
+        healthCalls++;
+        if (healthCalls === 1) throw new Error("never healthy");
+      },
+    });
+    await assert.rejects(() => getEngine(settings, () => {}, deps));
+    const handle = await getEngine(settings, () => {}, deps);
+    assert.ok(handle);
+    await stopEngine();
+  });
+});

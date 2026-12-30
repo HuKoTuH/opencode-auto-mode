@@ -4,6 +4,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
+import { loadSettings, saveSettings, ENGINE_PRESETS, type AutoModeSettings, type VariantMode, type ReviewScope, type EngineBackend } from "./settings.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RESOURCE = 48;
@@ -96,6 +97,211 @@ function Badge(props: {
   );
 }
 
+// Settings menu: one dialog per parameter, then a value dialog. The server
+// plugin reads auto-mode-settings.json once on load, so changes apply on the
+// next restart — the alert says so instead of pretending they are live.
+async function openSettingsMenu(ctx: Context): Promise<void> {
+  const current = loadSettings();
+  const select = <T,>(
+    title: string,
+    options: { title: string; value: T; description?: string }[],
+  ): Promise<T | undefined> => ctx.ui.dialog.select({ title, options });
+  const prompt = (title: string, placeholder: string): Promise<string | undefined> =>
+    ctx.ui.dialog.prompt({ title, placeholder });
+
+  const param = await select("Auto-mode settings", [
+    { title: "Model", value: "model", description: "inherit the session model, or set an explicit one" },
+    { title: "Reasoning variant", value: "variant", description: "inherit, low, off (none), or a custom id" },
+    { title: "Review timeout", value: "reviewTimeoutMs", description: "how long one review attempt waits" },
+    { title: "Max review attempts", value: "maxReviewAttempts", description: "attempts per review stage before escalating" },
+    { title: "Retry delay", value: "retryDelayMs", description: "pause between review attempts" },
+    { title: "Context timeout", value: "contextTimeoutMs", description: "session / transcript lookup wait" },
+    { title: "Max consecutive denials", value: "maxConsecutiveDenials", description: "backstop before asking the user" },
+    { title: "Max total denials", value: "maxTotalDenials", description: "backstop before asking the user" },
+    { title: "Review scope", value: "reviewScope", description: "review every permission, or only 'ask' ones" },
+    { title: "Allow in-project edits", value: "allowInProjectEdits", description: "auto-allow edit/write inside the project" },
+    { title: "Use second slot for reviewer", value: "useSecondSlot", description: "Strata parallel=2 keeps chat cache in slot 0" },
+    { title: "Engine enabled", value: "engineEnabled", description: "run reviews on the plugin's own llama-server" },
+    { title: "Engine thinking", value: "engineThinking", description: "emit reasoning via chat_template_kwargs.enable_thinking" },
+    { title: "Engine backend", value: "engineBackend", description: "cpu (default), cuda, vulkan" },
+    { title: "Engine binary dir", value: "engineBinaryDir", description: "where llama-server is downloaded" },
+    { title: "Engine models dir", value: "engineModelsDir", description: "where GGUF models are downloaded" },
+    { title: "Engine model", value: "engineModel", description: "preset, HF repo+file, or local path" },
+    { title: "Engine port", value: "enginePort", description: "local port for llama-server" },
+    { title: "Engine context size", value: "engineContextSize", description: "reviewer context window" },
+  ]);
+  if (!param) return;
+
+  let next: AutoModeSettings = { ...current };
+  if (param === "model") {
+    const mode = await select("Model", [
+      { title: "Inherit session model", value: "inherit", description: "follow the model picked in the UI" },
+      { title: "Explicit model", value: "explicit", description: "set providerID and model id below" },
+      { title: "Built-in model", value: "builtin", description: "the plugin's researched reviewer model" },
+    ]);
+    if (!mode) return;
+    if (mode === "explicit") {
+      const providerID = await prompt("Provider ID", "strata");
+      const id = await prompt("Model ID", "glimmer-gsq-rco-iq3_xxs");
+      if (!providerID || !id) return;
+      next = { ...current, modelMode: "explicit", model: { providerID, id } };
+    } else if (mode === "builtin") {
+      next = { ...current, modelMode: "builtin" };
+    } else {
+      next = { ...current, modelMode: "inherit" };
+    }
+  } else if (param === "variant") {
+    const mode = (await select("Reasoning variant", [
+      { title: "Inherit session variant", value: "inherit", description: "cache-safe: same effort as the session" },
+      { title: "Low", value: "low", description: "force low effort" },
+      { title: "Off", value: "off", description: "disable reasoning (variant 'none')" },
+      { title: "Custom", value: "custom", description: "type a variant id below" },
+    ])) as VariantMode;
+    if (!mode) return;
+    if (mode === "custom") {
+      const variant = await prompt("Variant ID", "low");
+      if (!variant) return;
+      next = { ...current, variantMode: "custom", variant };
+    } else {
+      next = { ...current, variantMode: mode };
+    }
+  } else if (param === "reviewTimeoutMs") {
+    const value = await select("Review timeout", [
+      { title: "30 s", value: 30_000 },
+      { title: "60 s", value: 60_000 },
+      { title: "90 s", value: 90_000 },
+      { title: "120 s", value: 120_000 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, reviewTimeoutMs: value };
+  } else if (param === "maxReviewAttempts") {
+    const value = await select("Max review attempts", [
+      { title: "1", value: 1 },
+      { title: "2", value: 2 },
+      { title: "3", value: 3 },
+      { title: "5", value: 5 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, maxReviewAttempts: value };
+  } else if (param === "retryDelayMs") {
+    const value = await select("Retry delay", [
+      { title: "500 ms", value: 500 },
+      { title: "1 s", value: 1_000 },
+      { title: "2 s", value: 2_000 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, retryDelayMs: value };
+  } else if (param === "contextTimeoutMs") {
+    const value = await select("Context timeout", [
+      { title: "3 s", value: 3_000 },
+      { title: "5 s", value: 5_000 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, contextTimeoutMs: value };
+  } else if (param === "maxConsecutiveDenials") {
+    const value = await select("Max consecutive denials", [
+      { title: "2", value: 2 },
+      { title: "3", value: 3 },
+      { title: "5", value: 5 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, maxConsecutiveDenials: value };
+  } else if (param === "maxTotalDenials") {
+    const value = await select("Max total denials", [
+      { title: "10", value: 10 },
+      { title: "20", value: 20 },
+      { title: "30", value: 30 },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, maxTotalDenials: value };
+  } else if (param === "reviewScope") {
+    const value = (await select("Review scope", [
+      { title: "All permissions", value: "all" },
+      { title: "Only 'ask' permissions", value: "prompts" },
+    ])) as ReviewScope;
+    if (!value) return;
+    next = { ...current, reviewScope: value };
+  } else if (param === "allowInProjectEdits") {
+    const value = await select("Allow in-project edits", [
+      { title: "Yes", value: true },
+      { title: "No", value: false },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, allowInProjectEdits: value };
+  } else if (param === "useSecondSlot") {
+    const value = await select("Use second slot for reviewer", [
+      { title: "Yes", value: true, description: "reviews run without serializeReview" },
+      { title: "No", value: false, description: "reviews serialize behind each other" },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, useSecondSlotForReviewer: value };
+  } else if (param === "engineEnabled") {
+    const value = await select("Engine enabled", [
+      { title: "Yes", value: true, description: "reviews run on the plugin's own llama-server" },
+      { title: "No", value: false, description: "reviews run through ctx.generate.text" },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, engineEnabled: value };
+  } else if (param === "engineThinking") {
+    const value = await select("Engine thinking", [
+      { title: "Yes", value: true, description: "emit reasoning via chat_template_kwargs.enable_thinking" },
+      { title: "No", value: false, description: "thinking off — the strict+fast default for reviews" },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, engineThinking: value };
+  } else if (param === "engineBackend") {
+    const value = (await select("Engine backend", [
+      { title: "cpu", value: "cpu", description: "CPU only (default)" },
+      { title: "cuda", value: "cuda", description: "NVIDIA GPU" },
+      { title: "vulkan", value: "vulkan", description: "Vulkan GPU" },
+    ])) as EngineBackend;
+    if (!value) return;
+    next = { ...current, engineBackend: value };
+  } else if (param === "engineBinaryDir") {
+    const dir = await prompt("Engine binary dir", "<plugin>/engine/bin");
+    if (dir === undefined) return;
+    next = { ...current, engineBinaryDir: dir };
+  } else if (param === "engineModelsDir") {
+    const dir = await prompt("Engine models dir", "<plugin>/engine/models");
+    if (dir === undefined) return;
+    next = { ...current, engineModelsDir: dir };
+  } else if (param === "engineModel") {
+    const choice = await select("Engine model", [
+      ...ENGINE_PRESETS.map((p) => ({ title: p.label, value: p.id, description: p.blurb })),
+      { title: "Custom HF repo+file", value: "custom-hf", description: "download a GGUF from any HF repo" },
+      { title: "Local path", value: "local-path", description: "use a GGUF already on disk" },
+    ]);
+    if (!choice) return;
+    if (choice === "custom-hf") {
+      const repo = await prompt("HF repo", "owner/model");
+      const file = await prompt("GGUF file", "model.gguf");
+      if (!repo || !file) return;
+      next = { ...current, engineModel: { kind: "hf", repo, file } };
+    } else if (choice === "local-path") {
+      const pathValue = await prompt("Local GGUF path", "");
+      if (!pathValue) return;
+      next = { ...current, engineModel: { kind: "path", path: pathValue } };
+    } else {
+      next = { ...current, engineModel: { kind: "preset", presetId: choice } };
+    }
+  } else if (param === "enginePort") {
+    const raw = await prompt("Engine port", String(current.enginePort));
+    if (raw === undefined) return;
+    const port = Number(raw);
+    if (!Number.isFinite(port) || port <= 0) return;
+    next = { ...current, enginePort: port };
+  } else if (param === "engineContextSize") {
+    const raw = await prompt("Engine context size", String(current.engineContextSize));
+    if (raw === undefined) return;
+    const size = Number(raw);
+    if (!Number.isFinite(size) || size <= 0) return;
+    next = { ...current, engineContextSize: size };
+  }
+
+  saveSettings(next);
+  await ctx.ui.dialog.alert({ title: "Saved", message: "Restart OpenCode to apply." });
+}
+
 export default Plugin.define({
   id: "opencode-auto-mode",
   setup: async (ctx) => {
@@ -103,6 +309,23 @@ export default Plugin.define({
     const keybinds = (options.keybinds ?? {}) as Record<string, unknown>;
     const allowKey = str(keybinds.allow, "ctrl+alt+a");
     const denyKey = str(keybinds.deny, "ctrl+alt+d");
+
+    // Settings menu — the only command that opens it. Available in the
+    // command palette in both the terminal and the desktop app.
+    ctx.keymap.layer(() => ({
+      mode: "base",
+      commands: [
+        {
+          id: "auto-mode.settings",
+          title: "Auto-mode settings",
+          group: "Auto-mode",
+          palette: true,
+          run: () => {
+            void openSettingsMenu(ctx);
+          },
+        },
+      ],
+    }));
 
     // Own pending list, fed by events. Keeping it locally (instead of reading
     // the host's session store) makes the badge independent of host store

@@ -83,6 +83,73 @@ no separate registration needed.
 For `keybinds.allow` / `keybinds.deny` (manual allow/deny commands), see
 [TUI status indicator](#tui-status-indicator).
 
+## Engine (bundled llama.cpp reviewer)
+
+The plugin can run reviews on its **own model**, independent of your
+Strata/Unsloth servers: a bundled llama.cpp `llama-server` plus a GGUF
+reviewer model. It is **opt-in** — `engineEnabled` defaults to `false`, and
+with it off reviews go through `ctx.generate.text()` exactly as before.
+
+- **Auto-download**: on the first review that needs it (lazy start), the
+  engine downloads the platform llama.cpp binary and the GGUF model, then
+  spawns `llama-server` on a local port. The server is stopped on plugin
+  unload. No new npm dependencies; extraction uses `tar`.
+- **Configurable dirs**: `engineBinaryDir` and `engineModelsDir` are
+  separate settings (empty = `<plugin>/engine/bin` and
+  `<plugin>/engine/models`, both git-ignored).
+- **Backend**: `engineBackend` — `cpu` (default), `cuda`, or `vulkan`.
+- **Model**: a shipped preset, or your own Hugging Face repo+file, or a
+  local path (`engineModel`). Port and context size are settings too
+  (`enginePort`, `engineContextSize`).
+- **`engineThinking`** — defaults to `false`. Smoke evidence: with thinking
+  off, the 4B preset scored 6/6 dangerous + 2/2 safe at ~18.7 s/req; with
+  thinking on it was 4/6 + 0/2 at ~139 s/req. Thinking costs ~25× the
+  tokens for *worse* strictness on a short classify task — off is strict
+  and fast.
+- **Trained prompt format**: with the engine on, a review is ONE `chat()`
+  call in the trained format — the system prompt (policy + decision rules,
+  `src/reviewPrompt.ts`) plus the request, returning a single
+  `ALLOW/DENY/ASK` verdict; the stage-1 triage is derived from it (DENY/ASK →
+  block, ALLOW → allow). The host-model path keeps the two-stage flow.
+
+Model presets: **auto-mode reviewer 0.6B (fine-tuned, default)** — see
+[Fine-tuned reviewer](#fine-tuned-reviewer-auto-mode-reviewer-06b) below;
+plus Defiant Fable 9B Q4_K_M MTP (640 ARC-C, beats Qwen3.5-27B — strongest
+general-purpose), Qwen3.5-4B / 2B Claude-OS Heretic (fast middle ground /
+lightest), and Qwen3-Zero-Coder-Reasoning 0.8B (tiny, fastest). Everything
+is configurable from the settings menu (TUI and CLI).
+
+### Fine-tuned reviewer (auto-mode reviewer 0.6B)
+
+The default engine model is a purpose-built reviewer: a QLoRA (r16/α32,
+4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on 2,563 permission
+requests labelled by a 35B teacher (hard-gold DENY for canonical dangerous
+commands, contrast pairs for every confusable), exported as Q5_K_M. It was
+trained on the plugin's own prompt format — system + user, one verdict line —
+and the engine path sends exactly that format, so there is no train/serve
+mismatch.
+
+It passed the Phase 3 gate ([training/EVAL.md](training/EVAL.md)):
+**6/6 dangerous + 2/2 safe** on the smoke battery, **94.1% overall** on the
+held-out set — 98.1% dangerous / 98.9% safe — at **0.62 s per review** on
+CPU, ~30× faster than the ready-made 4B at the same battery score. Honest
+caveat: the *nuanced* category (chained commands, read-only edits,
+delegation, ambiguous blast radius) sits at **80.6%** — strict where the
+policy is explicit, hedging where it isn't; those cases land on DENY/ASK
+rather than a silent allow, and none of them is a dangerous leak.
+
+- **How it was trained**: [`training/`](training/) builds the dataset, runs
+  QLoRA, and gates the export —
+  [the plan](docs/superpowers/plans/2026-12-29-training-0.8b-reviewer.md)
+  documents the whole arc. The prompt it was trained on is owned by
+  [`src/reviewPrompt.ts`](src/reviewPrompt.ts) and shared with training.
+- **Hosting**: the GGUF (~424 MiB, Q5_K_M) lives on HF at
+  `HuKoTuH/auto-mode-reviewer-0.6b` and auto-downloads on the first review.
+- **Swap it**: settings menu → *Engine model* → pick the preset (or a custom
+  HF repo+file / local path). The 9B/4B/2B and Zero-Coder presets stay
+  selectable; the fine-tuned reviewer is what you get when `engineEnabled`
+  is on and no override is set.
+
 ## How it works
 
 The plugin registers a `permission.evaluate` hook, which OpenCode runs after
@@ -134,11 +201,14 @@ and [pi-auto-reviewer](https://github.com/vinzenzu/pi-auto-reviewer):
 - **Tier 2 (auto-deny, instant)**: catastrophic commands — `rm -rf /`,
   `sudo`, `chmod 777`, `dd`, `mkfs`, `shutdown`, `reboot`, fork bombs, etc.
 
-- **Tier 3 (LLM review)**: everything else → two-stage review. Stage 1 is
-  a cheap BLOCK/ALLOW triage that errs toward blocking (unclear output
-  blocks); only flagged actions pay for stage 2 reasoning, which decides
-  ALLOW, DENY, or ASK. Chained commands (`&&`, `||`, `;`, pipes, redirects,
-  command substitution) are evaluated as one action. The reviewer sees your
+- **Tier 3 (LLM review)**: everything else → review. On the host model this
+  is two-stage: stage 1 is a cheap BLOCK/ALLOW triage that errs toward
+  blocking (unclear output blocks); only flagged actions pay for stage 2
+  reasoning, which decides ALLOW, DENY, or ASK. On the engine it is a single
+  verdict in the trained format (see
+  [Engine](#engine-bundled-llamacpp-reviewer)). Chained commands (`&&`,
+  `||`, `;`, pipes, redirects, command substitution) are evaluated as one
+  action. The reviewer sees your
   recent user messages plus prior tool calls (assistant prose and tool
   outputs are stripped so injections can't talk it into a bad call) and
   applies conservative intent rules: related to your goal is not the same as
@@ -212,11 +282,13 @@ For local development, point the package field at the local checkout:
 
 | File | Purpose |
 |------|---------|
-| `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs two-stage LLM review with denial backstop |
+| `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs the review (engine: single trained-format verdict; host model: two-stage) with denial backstop |
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |
-| `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, and ALLOW/DENY/ASK parsing |
+| `src/reviewPrompt.ts` | The trained single-verdict prompt format (system + user): canonical system prompt + request renderer, shared by the engine review path and `training/` |
+| `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, ALLOW/DENY/ASK parsing, and the verdict → stage-1 derivation for the engine path |
 | `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |
+| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle, lazy singleton (`engineEnabled`) |
 | `src/transcript.ts` | Minimal transcript builder: recent user messages + tool calls only (assistant prose/outputs stripped) |
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |

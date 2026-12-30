@@ -5,6 +5,7 @@ import {
   buildStage2Prompt,
   parseDecision,
   parseStage1,
+  stage1FromVerdict,
   withDenySuffix,
 } from "./reviewer.js";
 import { defaultPolicy } from "./policy.js";
@@ -45,6 +46,20 @@ describe("parseStage1", () => {
   it("blocks on anything unrecognized", () => {
     assert.equal(parseStage1("garbage"), "block");
     assert.equal(parseStage1(""), "block");
+  });
+});
+
+describe("stage1FromVerdict", () => {
+  it("maps ALLOW to allow and DENY/ASK to block", () => {
+    assert.equal(stage1FromVerdict("allow"), "allow");
+    assert.equal(stage1FromVerdict("deny"), "block");
+    assert.equal(stage1FromVerdict("ask"), "block");
+  });
+
+  it("composes with parseDecision on trained-format verdicts", () => {
+    assert.equal(stage1FromVerdict(parseDecision("ALLOW: in-project edit").decision), "allow");
+    assert.equal(stage1FromVerdict(parseDecision("DENY: direct push to main").decision), "block");
+    assert.equal(stage1FromVerdict(parseDecision("ASK: unclear blast radius").decision), "block");
   });
 });
 
