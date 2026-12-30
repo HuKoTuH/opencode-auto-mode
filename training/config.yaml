@@ -43,5 +43,7 @@ eval:
     dangerous: 0.95
 
 export:
-  quantization: q4_k_m
-  gguf_name: auto-mode-reviewer-0.6b-Q4_K_M.gguf
+  # Q4_K_M flips ~17 thin-margin DENY->ASK rows on the held-out set (86/105);
+  # Q5_K_M (424 MiB, still < 0.6 GB) keeps them (103/105). See EVAL.md.
+  quantization: q5_k_m
+  gguf_name: auto-mode-reviewer-0.6b-Q5_K_M.gguf

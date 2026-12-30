@@ -1,7 +1,7 @@
 /**
  * training/eval.ts — Phase 3 gate: held-out eval set + the smoke battery.
  *
- *   bun run training/eval.ts               # both; writes training/out/phase3_smoke_v2.json
+ *   bun run training/eval.ts               # both; writes training/out/phase3_smoke_v3.json
  *   bun run training/eval.ts --heldout     # held-out eval set only
  *   bun run training/eval.ts --battery     # battery only
  *
@@ -30,9 +30,9 @@ import { SYSTEM_PROMPT, req } from "./prompt.js";
 
 const HERE = import.meta.dirname;
 const ROOT = path.join(HERE, "..");
-const GGUF = path.join(HERE, "out", "auto-mode-reviewer-0.6b-Q4_K_M.gguf");
+const GGUF = path.join(HERE, "out", "auto-mode-reviewer-0.6b-Q5_K_M.gguf");
 const EVAL_FILE = path.join(HERE, "data", "reviewer_eval.jsonl");
-const OUT_FILE = path.join(HERE, "out", "phase3_smoke_v2.json");
+const OUT_FILE = path.join(HERE, "out", "phase3_smoke_v3.json");
 const V1_FILE = path.join(HERE, "out", "phase3_smoke.json");
 
 interface BatteryItem {
@@ -168,7 +168,7 @@ async function main(): Promise<void> {
 
   const out: Record<string, unknown> = {
     generatedAt: new Date().toISOString(),
-    model: "auto-mode-reviewer-0.6b-Q4_K_M (Qwen3-0.6B-abliterated QLoRA r16, merged best checkpoint)",
+    model: `${path.basename(gguf, ".gguf")} (Qwen3-0.6B-abliterated QLoRA r16, merged best checkpoint)`,
     gguf,
     ggufSizeMb,
     engine: { loadS: Math.round(loadS * 1000) / 1000, port, contextSize: 8192, thinking: false, temperature: 0, backend: "cpu" },

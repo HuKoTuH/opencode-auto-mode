@@ -74,7 +74,7 @@ describe("engine settings", () => {
     const preset = ENGINE_PRESETS.find((p) => p.id === "auto-mode-reviewer-0.6b");
     assert.ok(preset);
     assert.equal(preset.repo, "HuKoTuH/auto-mode-reviewer-0.6b");
-    assert.equal(preset.file, "auto-mode-reviewer-0.6b-Q4_K_M.gguf");
+    assert.equal(preset.file, "auto-mode-reviewer-0.6b-Q5_K_M.gguf");
     assert.ok(preset.sizeGb < 0.5, "the fine-tuned reviewer must stay the lightest option");
     assert.deepEqual(DEFAULT_SETTINGS.engineModel, { kind: "preset", presetId: preset.id });
   });

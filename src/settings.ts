@@ -28,8 +28,8 @@ export const ENGINE_PRESETS: EnginePreset[] = [
     id: "auto-mode-reviewer-0.6b",
     label: "auto-mode reviewer 0.6B (fine-tuned)",
     repo: "HuKoTuH/auto-mode-reviewer-0.6b",
-    file: "auto-mode-reviewer-0.6b-Q4_K_M.gguf",
-    sizeGb: 0.36,
+    file: "auto-mode-reviewer-0.6b-Q5_K_M.gguf",
+    sizeGb: 0.41,
     blurb: "Fine-tuned for strict permission review; passes the 6/6+2/2 gate; ~36x faster than 4B.",
   },
   {

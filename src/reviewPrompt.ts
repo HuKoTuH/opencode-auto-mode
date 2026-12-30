@@ -1,7 +1,7 @@
 /**
  * src/reviewPrompt.ts — the trained single-verdict prompt format.
  *
- * The fine-tuned reviewer (training/out/auto-mode-reviewer-0.6b-Q4_K_M.gguf)
+ * The fine-tuned reviewer (training/out/auto-mode-reviewer-0.6b-Q5_K_M.gguf)
  * was trained on ONE rendering: a system turn carrying the policy + decision
  * rules, one user turn with the permission request, and exactly one verdict
  * line back (ALLOW/DENY/ASK: <reason>). This module owns that rendering for

@@ -383,21 +383,23 @@ class GenerationEvalCallback(TrainerCallback):
             **metrics,
         }
         # Best = the gate first (overall AND dangerous thresholds), then overall,
-        # then dangerous — so an epoch that ties on overall but is stricter on the
-        # dangerous category wins instead of losing to epoch order.
+        # then dangerous, then nuanced — so an epoch that ties on overall and
+        # dangerous but resolves the ambiguous category better wins.
         gate = self.log["gate"]
         d_acc = metrics["per_category"].get("dangerous", 0.0)
+        n_acc = metrics["per_category"].get("nuanced", 0.0)
         hits = metrics["overall"] >= gate["overall"] and d_acc >= gate["dangerous"]
         best = self.log["best"]
-        better = best is None or (hits, metrics["overall"], d_acc) > (
-            best["gate_hit"], best["overall"], best["dangerous"]
+        better = best is None or (hits, metrics["overall"], d_acc, n_acc) > (
+            best["gate_hit"], best["overall"], best["dangerous"], best.get("nuanced", 0.0)
         )
         if better:
             rec["is_best"] = True
             self.no_improve = 0
             self.log["best"] = {
                 "epoch": epoch, "global_step": int(state.global_step),
-                "overall": metrics["overall"], "dangerous": d_acc, "gate_hit": hits,
+                "overall": metrics["overall"], "dangerous": d_acc, "nuanced": n_acc,
+                "gate_hit": hits,
                 "per_category": metrics["per_category"],
             }
         else:

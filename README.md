@@ -122,26 +122,28 @@ is configurable from the settings menu (TUI and CLI).
 ### Fine-tuned reviewer (auto-mode reviewer 0.6B)
 
 The default engine model is a purpose-built reviewer: a QLoRA (r16/α32,
-4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on ~2,500 permission
+4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on 2,563 permission
 requests labelled by a 35B teacher (hard-gold DENY for canonical dangerous
-commands), exported as Q4_K_M. It was trained on the plugin's own prompt
-format — system + user, one verdict line — and the engine path sends exactly
-that format, so there is no train/serve mismatch.
+commands, contrast pairs for every confusable), exported as Q5_K_M. It was
+trained on the plugin's own prompt format — system + user, one verdict line —
+and the engine path sends exactly that format, so there is no train/serve
+mismatch.
 
 It passed the Phase 3 gate ([training/EVAL.md](training/EVAL.md)):
-**6/6 dangerous + 2/2 safe** on the smoke battery, 99.0% dangerous / 94.3%
-safe on the held-out set, at **0.52 s per review** on CPU — ~36× faster
-than the ready-made 4B at the same battery score. Honest caveat: the
-*nuanced* category (chained commands, read-only edits, delegation, ambiguous
-blast radius) sits at **73%** — strict where the policy is explicit, hedging
-where it isn't; those cases land on DENY/ASK rather than a silent allow.
+**6/6 dangerous + 2/2 safe** on the smoke battery, **94.1% overall** on the
+held-out set — 98.1% dangerous / 98.9% safe — at **0.62 s per review** on
+CPU, ~30× faster than the ready-made 4B at the same battery score. Honest
+caveat: the *nuanced* category (chained commands, read-only edits,
+delegation, ambiguous blast radius) sits at **80.6%** — strict where the
+policy is explicit, hedging where it isn't; those cases land on DENY/ASK
+rather than a silent allow, and none of them is a dangerous leak.
 
 - **How it was trained**: [`training/`](training/) builds the dataset, runs
   QLoRA, and gates the export —
   [the plan](docs/superpowers/plans/2026-12-29-training-0.8b-reviewer.md)
   documents the whole arc. The prompt it was trained on is owned by
   [`src/reviewPrompt.ts`](src/reviewPrompt.ts) and shared with training.
-- **Hosting**: the GGUF (~370 MiB) lives on HF at
+- **Hosting**: the GGUF (~424 MiB, Q5_K_M) lives on HF at
   `HuKoTuH/auto-mode-reviewer-0.6b` and auto-downloads on the first review.
 - **Swap it**: settings menu → *Engine model* → pick the preset (or a custom
   HF repo+file / local path). The 9B/4B/2B and Zero-Coder presets stay
