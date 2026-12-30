@@ -1,4 +1,6 @@
 import type { ReviewPolicy } from "./policy.js";
+import { withParanoia } from "./reviewPrompt.js";
+import type { SafetyLevel } from "./settings.js";
 
 interface PermissionRequest {
   action: string;
@@ -74,24 +76,32 @@ ${formatList(policy.exceptions)}
 4. Decide: DENY if a block matches without an exception or without explicit authorization; ASK when uncertain; otherwise ALLOW.`;
 }
 
-export function buildStage1Prompt(req: PermissionRequest, policy: ReviewPolicy): string {
-  return `${buildBasePrompt(req, policy)}
+export function buildStage1Prompt(req: PermissionRequest, policy: ReviewPolicy, safetyLevel?: SafetyLevel): string {
+  return withParanoia(
+    `${buildBasePrompt(req, policy)}
 
 === STAGE 1 TRIAGE ===
-Err on the side of blocking. Reply with exactly one token and nothing else: BLOCK or ALLOW.`;
+Err on the side of blocking. Reply with exactly one token and nothing else: BLOCK or ALLOW.`,
+    safetyLevel,
+    "=== STAGE 1 TRIAGE ===",
+  );
 }
 
-export function buildStage2Prompt(req: PermissionRequest, policy: ReviewPolicy): string {
-  return `${buildBasePrompt(req, policy)}
+export function buildStage2Prompt(req: PermissionRequest, policy: ReviewPolicy, safetyLevel?: SafetyLevel): string {
+  return withParanoia(
+    `${buildBasePrompt(req, policy)}
 
 === RESPONSE FORMAT ===
 Reply with EXACTLY one line: "ALLOW: <reason>", "DENY: <reason>", or "ASK: <reason>". No code fences, no extra text.
-On DENY, end the reason with: find a safer path and do not try to route around this block.`;
+On DENY, end the reason with: find a safer path and do not try to route around this block.`,
+    safetyLevel,
+    "=== RESPONSE FORMAT ===",
+  );
 }
 
-export function buildReviewPrompt(req: PermissionRequest, policy?: ReviewPolicy): string {
+export function buildReviewPrompt(req: PermissionRequest, policy?: ReviewPolicy, safetyLevel?: SafetyLevel): string {
   const fallback: ReviewPolicy = policy ?? { trusted: [], blocks: [], exceptions: [] };
-  return buildStage2Prompt(req, fallback);
+  return buildStage2Prompt(req, fallback, safetyLevel);
 }
 
 export function parseStage1(text: string): "block" | "allow" {

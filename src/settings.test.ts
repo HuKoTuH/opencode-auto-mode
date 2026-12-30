@@ -1,13 +1,17 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_SETTINGS,
   ENGINE_PRESETS,
   loadSettings,
+  loadSettingsDetailed,
   saveSettings,
   variantForMode,
+  type SettingsLoadResult,
 } from "./settings.js";
 
 describe("variantForMode", () => {
@@ -36,6 +40,163 @@ describe("loadSettings", () => {
     assert.equal(typeof loaded.reviewTimeoutMs, "number");
     assert.equal(typeof loaded.maxReviewAttempts, "number");
     assert.ok(loaded.variantMode === "inherit" || loaded.variantMode === "low" || loaded.variantMode === "off" || loaded.variantMode === "custom");
+  });
+});
+
+describe("loadSettings degraded state (hybrid plan Step 1)", () => {
+  function tempFile(content: string | null): { file: string; dir: string } {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-settings-"));
+    const file = path.join(dir, "auto-mode-settings.json");
+    if (content !== null) fs.writeFileSync(file, content);
+    return { file, dir };
+  }
+
+  function load(file: string): { result: SettingsLoadResult; warnings: string[] } {
+    const warnings: string[] = [];
+    const result = loadSettingsDetailed({ file, warn: (message) => warnings.push(message) });
+    return { result, warnings };
+  }
+
+  it("missing file -> DEFAULT_SETTINGS, one warning naming the file, never throws", () => {
+    const { file, dir } = tempFile(null);
+    try {
+      const { result, warnings } = load(file);
+      assert.equal(result.posture, "degraded");
+      assert.deepEqual(result.settings, DEFAULT_SETTINGS);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /not found/);
+      assert.ok(warnings[0].includes(path.basename(file)), "warning must name the file");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("malformed JSON -> DEFAULT_SETTINGS + one warning, never throws", () => {
+    const { file, dir } = tempFile("{not json at all");
+    try {
+      const { result, warnings } = load(file);
+      assert.equal(result.posture, "degraded");
+      assert.deepEqual(result.settings, DEFAULT_SETTINGS);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /malformed JSON/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wrong-typed values -> DEFAULT_SETTINGS + warning naming the key", () => {
+    const { file, dir } = tempFile(JSON.stringify({ reviewTimeoutMs: "fast", allowInProjectEdits: "yes" }));
+    try {
+      const { result, warnings } = load(file);
+      assert.equal(result.posture, "degraded");
+      assert.deepEqual(result.settings, DEFAULT_SETTINGS);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /reviewTimeoutMs/);
+      assert.match(warnings[0], /expected number/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("non-object top level -> degraded", () => {
+    for (const content of ['"just a string"', "[1, 2]", "42"]) {
+      const { file, dir } = tempFile(content);
+      try {
+        const { result } = load(file);
+        assert.equal(result.posture, "degraded", content);
+        assert.deepEqual(result.settings, DEFAULT_SETTINGS, content);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("bad enum and bad nested engineModel -> degraded", () => {
+    for (const content of [
+      JSON.stringify({ modelMode: "sometimes" }),
+      JSON.stringify({ engineModel: { kind: "magic" } }),
+      JSON.stringify({ engineModel: { kind: "hf", repo: "x/y" } }),
+    ]) {
+      const { file, dir } = tempFile(content);
+      try {
+        const { result } = load(file);
+        assert.equal(result.posture, "degraded", content);
+        assert.deepEqual(result.settings, DEFAULT_SETTINGS, content);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("valid partial file -> ready, merged over defaults, no warning", () => {
+    const { file, dir } = tempFile(JSON.stringify({ reviewTimeoutMs: 4321, engineEnabled: true }));
+    try {
+      const { result, warnings } = load(file);
+      assert.equal(result.posture, "ready");
+      assert.equal(result.settings.reviewTimeoutMs, 4321);
+      assert.equal(result.settings.engineEnabled, true);
+      assert.equal(result.settings.maxReviewAttempts, DEFAULT_SETTINGS.maxReviewAttempts);
+      assert.equal(warnings.length, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("degraded posture does not weaken the defaults (ordinary work still runs)", () => {
+    const { file, dir } = tempFile("{broken");
+    try {
+      const { result } = load(file);
+      assert.equal(result.posture, "degraded");
+      // The safe fallbacks: engine off, denials bounded, in-project edits allowed.
+      assert.equal(result.settings.engineEnabled, false);
+      assert.equal(result.settings.maxConsecutiveDenials, DEFAULT_SETTINGS.maxConsecutiveDenials);
+      assert.equal(result.settings.allowInProjectEdits, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("secret guard + safety levels (hybrid plan Step 2)", () => {
+  function tempFile(content: string | null): { file: string; dir: string } {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-settings-"));
+    const file = path.join(dir, "auto-mode-settings.json");
+    if (content !== null) fs.writeFileSync(file, content);
+    return { file, dir };
+  }
+
+  it("defaults: secret protection on, standard safety level", () => {
+    assert.equal(DEFAULT_SETTINGS.secretProtection, true);
+    assert.equal(DEFAULT_SETTINGS.safetyLevel, "standard");
+  });
+
+  it("wrong-typed secretProtection/safetyLevel degrade the file, naming the key", () => {
+    for (const [content, key] of [
+      [JSON.stringify({ secretProtection: "yes" }), "secretProtection"],
+      [JSON.stringify({ safetyLevel: "lax" }), "safetyLevel"],
+    ] as const) {
+      const { file, dir } = tempFile(content);
+      try {
+        const result = loadSettingsDetailed({ file, warn: () => {} });
+        assert.equal(result.posture, "degraded", content);
+        assert.match(result.reason ?? "", new RegExp(key));
+        assert.deepEqual(result.settings, DEFAULT_SETTINGS, content);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("the toggle + level load from a valid partial file over the defaults", () => {
+    const { file, dir } = tempFile(JSON.stringify({ secretProtection: false, safetyLevel: "paranoid" }));
+    try {
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.posture, "ready");
+      assert.equal(result.settings.secretProtection, false);
+      assert.equal(result.settings.safetyLevel, "paranoid");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

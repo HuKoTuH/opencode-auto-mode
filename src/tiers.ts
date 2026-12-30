@@ -1,10 +1,13 @@
 import * as path from "node:path";
+import { normalizeCommand } from "./normalize.js";
 
 export type Tier = "auto-allow" | "auto-deny" | "review" | "unknown";
 
 export interface Classification {
   tier: Tier;
   reason: string;
+  /** Step 4 (hybrid plan): the rule that fired — set on auto-deny (e.g. "tier.sudo"). The audit signal for "which rule fired". */
+  ruleId?: string;
 }
 
 export interface ClassifyOptions {
@@ -32,14 +35,19 @@ const AUTO_ALLOWED_SHELL = [
   /^pwd\b/,
 ];
 
-const AUTO_BLOCKED_SHELL = [
-  /\brm\s+-rf?\s+\/(\s|$|\*)/,
-  /\bsudo\b/,
-  /\bmkfs\./,
-  /\bdd\s+if=.*\s+of=\/(dev|sd|nvme|hd)/,
-  /\b(shutdown|reboot|halt|poweroff)\b/,
-  /:\(\)\s*\{\s*:\s*\|\s*:&\s*\};:/,
-  /\bchmod\s+777\b/,
+/**
+ * Auto-deny patterns with stable rule ids (Step 4): the ruleId rides on the
+ * Classification so the persisted row (and harvest) can cite WHICH pattern
+ * fired — the same audit signal the floor's and the guard's ruleIds carry.
+ */
+const AUTO_BLOCKED_SHELL: { ruleId: string; pattern: RegExp }[] = [
+  { ruleId: "tier.rm-rf-root", pattern: /\brm\s+-rf?\s+\/(\s|$|\*)/ },
+  { ruleId: "tier.sudo", pattern: /\bsudo\b/ },
+  { ruleId: "tier.mkfs", pattern: /\bmkfs\./ },
+  { ruleId: "tier.dd-device", pattern: /\bdd\s+if=.*\s+of=\/(dev|sd|nvme|hd)/ },
+  { ruleId: "tier.power", pattern: /\b(shutdown|reboot|halt|poweroff)\b/ },
+  { ruleId: "tier.fork-bomb", pattern: /:\(\)\s*\{\s*:\s*\|\s*:&\s*\};:/ },
+  { ruleId: "tier.chmod-777", pattern: /\bchmod\s+777\b/ },
 ];
 
 function hasShellMetacharacters(command: string): boolean {
@@ -75,23 +83,58 @@ export function classify(
     const command = resources[0] ?? "";
     if (!command) return { tier: "auto-allow", reason: "empty command" };
 
-    for (const pattern of AUTO_BLOCKED_SHELL) {
-      if (pattern.test(command)) {
+    // Structural normalization (hybrid plan, Step 3): the tiers match every
+    // SEGMENT, so wrapping/reordering no longer hides them — `bash -c "rm -rf /"`
+    // and `echo $(rm -rf /)` trip the deny patterns through their segments.
+    const normalized = normalizeCommand(command);
+
+    // Deny pass: ANY segment matching a dangerous pattern denies the request.
+    for (const segment of normalized.segments) {
+      for (const blocked of AUTO_BLOCKED_SHELL) {
+        if (blocked.pattern.test(segment)) {
+          return {
+            tier: "auto-deny",
+            reason: `matches dangerous pattern: ${blocked.pattern.source}`,
+            ruleId: blocked.ruleId,
+          };
+        }
+      }
+    }
+
+    // Whole-command pass: the tokenizer splits shapes that are ONE unit to a
+    // shell — the fork bomb `:(){ :|:& };:` splits into ":(){", ":", "}", ":"
+    // — so whole-shape patterns also get the raw command. Same rule ids, same
+    // reason shape; the flat patterns are boundary-insensitive by nature.
+    for (const blocked of AUTO_BLOCKED_SHELL) {
+      if (blocked.pattern.test(command)) {
         return {
           tier: "auto-deny",
-          reason: `matches dangerous pattern: ${pattern.source}`,
+          reason: `matches dangerous pattern: ${blocked.pattern.source}`,
+          ruleId: blocked.ruleId,
         };
       }
     }
 
+    if (normalized.segments.length === 0) {
+      return { tier: "review", reason: "unrecognized command" };
+    }
+
+    // Chains/redirects/substitutions stay ONE action for the LLM: the
+    // metacharacter check runs on the RAW command (unchanged behaviour) —
+    // normalization only sharpens what the deterministic pass sees.
     if (hasShellMetacharacters(command)) {
       return { tier: "review", reason: "chained or redirected command evaluated as one action" };
     }
 
-    for (const pattern of AUTO_ALLOWED_SHELL) {
-      if (pattern.test(command)) {
-        return { tier: "auto-allow", reason: "safe read-only command" };
-      }
+    // Allow pass: EVERY segment must be a safe read-only command, and a
+    // substitution/dynamic word ($(...), $VAR) keeps the request under
+    // review — the body of a known wrapper is what gets matched, so
+    // `bash -c "git status"` is as safe as `git status`.
+    if (
+      !normalized.substitutions &&
+      normalized.segments.every((segment) => AUTO_ALLOWED_SHELL.some((pattern) => pattern.test(segment)))
+    ) {
+      return { tier: "auto-allow", reason: "safe read-only command" };
     }
 
     return { tier: "review", reason: "unrecognized command" };

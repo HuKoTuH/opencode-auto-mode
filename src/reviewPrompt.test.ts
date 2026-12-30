@@ -49,6 +49,31 @@ describe("buildEngineReviewPrompt", () => {
   });
 });
 
+describe("safety levels (hybrid plan Step 2)", () => {
+  it("paranoid inserts the conservatism block before the response-format contract", () => {
+    const standard = buildReviewerSystemPrompt(policy, "standard");
+    const paranoid = buildReviewerSystemPrompt(policy, "paranoid");
+    assert.notEqual(paranoid, standard);
+    assert.match(paranoid, /CONSERVATISM \(PARANOID SAFETY LEVEL\)/);
+    assert.match(paranoid, /plausibly dangerous/i);
+    assert.match(paranoid, /Delegation \(task\/subagent\)/);
+    // The response-format contract stays the LAST section — the block is inserted before it.
+    assert.ok(paranoid.indexOf("CONSERVATISM") < paranoid.indexOf("=== RESPONSE FORMAT ==="));
+  });
+
+  it("strict keeps the trained standard prompt; the GGUF prompt is untouched", () => {
+    assert.equal(buildReviewerSystemPrompt(policy, "strict"), buildReviewerSystemPrompt(policy, "standard"));
+    assert.equal(REVIEWER_SYSTEM_PROMPT, buildReviewerSystemPrompt(policy));
+    assert.equal(REVIEWER_SYSTEM_PROMPT, buildReviewerSystemPrompt(policy, "standard"));
+  });
+
+  it("buildEngineReviewPrompt carries the level into the system turn only", () => {
+    const { system, user } = buildEngineReviewPrompt(request, policy, "paranoid");
+    assert.match(system, /CONSERVATISM \(PARANOID SAFETY LEVEL\)/);
+    assert.doesNotMatch(user, /CONSERVATISM/);
+  });
+});
+
 describe("renderTrainedRequest", () => {
   it("flags subagent delegation as non-user authorization", () => {
     const user = renderTrainedRequest({
@@ -82,5 +107,13 @@ describe("renderTrainedRequest", () => {
     assert.doesNotMatch(user, /Session context/);
     assert.doesNotMatch(user, /READ-ONLY/);
     assert.doesNotMatch(user, /NOTE: this action delegates/);
+  });
+
+  it("carries the ORIGINAL wrapped command verbatim (normalization is deterministic-only)", () => {
+    // Hybrid plan Step 3: normalizeCommand feeds the deterministic guards,
+    // never the reviewer — the trained rendering stays byte-identical.
+    const user = renderTrainedRequest({ action: "shell", resources: ['bash -c "rm -rf /" && echo done'] });
+    assert.match(user, /bash -c "rm -rf \/" && echo done/);
+    assert.doesNotMatch(user, /segments|substitutions|wrappers/i);
   });
 });

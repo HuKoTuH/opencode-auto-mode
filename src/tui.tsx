@@ -4,7 +4,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
-import { loadSettings, saveSettings, ENGINE_PRESETS, type AutoModeSettings, type VariantMode, type ReviewScope, type EngineBackend } from "./settings.js";
+import { loadSettings, saveSettings, ENGINE_PRESETS, type AutoModeSettings, type VariantMode, type ReviewScope, type EngineBackend, type SafetyLevel } from "./settings.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_RESOURCE = 48;
@@ -120,6 +120,8 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     { title: "Max total denials", value: "maxTotalDenials", description: "backstop before asking the user" },
     { title: "Review scope", value: "reviewScope", description: "review every permission, or only 'ask' ones" },
     { title: "Allow in-project edits", value: "allowInProjectEdits", description: "auto-allow edit/write inside the project" },
+    { title: "Secret protection", value: "secretProtection", description: "hard block on reading/writing .env, keys, credentials" },
+    { title: "Safety level", value: "safetyLevel", description: "standard (ASK allowed), strict (fail-closed), paranoid (maximal conservatism)" },
     { title: "Use second slot for reviewer", value: "useSecondSlot", description: "Strata parallel=2 keeps chat cache in slot 0" },
     { title: "Engine enabled", value: "engineEnabled", description: "run reviews on the plugin's own llama-server" },
     { title: "Engine thinking", value: "engineThinking", description: "emit reasoning via chat_template_kwargs.enable_thinking" },
@@ -228,6 +230,21 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     ]);
     if (value === undefined) return;
     next = { ...current, allowInProjectEdits: value };
+  } else if (param === "secretProtection") {
+    const value = await select("Secret protection", [
+      { title: "Yes", value: true, description: "hard block on content access to secret paths" },
+      { title: "No", value: false, description: "the LLM weighs secrets; no deterministic block" },
+    ]);
+    if (value === undefined) return;
+    next = { ...current, secretProtection: value };
+  } else if (param === "safetyLevel") {
+    const value = (await select("Safety level", [
+      { title: "Standard", value: "standard", description: "ALLOW/DENY/ASK — the LLM judges ambiguity" },
+      { title: "Strict", value: "strict", description: "ASK collapses to DENY — fail-closed" },
+      { title: "Paranoid", value: "paranoid", description: "strict + maximal conservatism in the reviewer prompt" },
+    ])) as SafetyLevel;
+    if (!value) return;
+    next = { ...current, safetyLevel: value };
   } else if (param === "useSecondSlot") {
     const value = await select("Use second slot for reviewer", [
       { title: "Yes", value: true, description: "reviews run without serializeReview" },

@@ -1,5 +1,5 @@
 import * as readline from "node:readline";
-import { loadSettings, saveSettings, ENGINE_PRESETS, type VariantMode, type ReviewScope, type EngineBackend } from "./settings.js";
+import { loadSettings, saveSettings, ENGINE_PRESETS, type VariantMode, type ReviewScope, type EngineBackend, type SafetyLevel } from "./settings.js";
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
@@ -36,6 +36,8 @@ async function main(): Promise<void> {
       { label: "Max total denials", value: "maxTotalDenials" },
       { label: "Review scope", value: "reviewScope" },
       { label: "Allow in-project edits", value: "allowInProjectEdits" },
+      { label: "Secret protection", value: "secretProtection" },
+      { label: "Safety level", value: "safetyLevel" },
       { label: "Use second slot for reviewer", value: "useSecondSlot" },
       { label: "Engine enabled", value: "engineEnabled" },
       { label: "Engine thinking", value: "engineThinking" },
@@ -145,6 +147,21 @@ async function main(): Promise<void> {
       ]);
       if (value === undefined) continue;
       next = { ...current, allowInProjectEdits: value };
+    } else if (param === "secretProtection") {
+      const value = await pick("Secret protection", [
+        { label: "Yes (hard block on secret paths)", value: true },
+        { label: "No (the LLM weighs secrets, no hard block)", value: false },
+      ]);
+      if (value === undefined) continue;
+      next = { ...current, secretProtection: value };
+    } else if (param === "safetyLevel") {
+      const value = (await pick("Safety level", [
+        { label: "Standard (ALLOW/DENY/ASK — the LLM judges ambiguity)", value: "standard" },
+        { label: "Strict (ASK collapses to DENY — fail-closed)", value: "strict" },
+        { label: "Paranoid (strict + maximal conservatism)", value: "paranoid" },
+      ])) as SafetyLevel;
+      if (!value) continue;
+      next = { ...current, safetyLevel: value };
     } else if (param === "useSecondSlot") {
       const value = await pick("Use second slot for reviewer", [
         { label: "Yes", value: true },

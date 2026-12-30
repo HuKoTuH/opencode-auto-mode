@@ -14,7 +14,8 @@ cc-safety-net is a deterministic parser+rules gate with **no LLM**: reliable on
 structural evasion, fast, offline, but blind to ambiguous semantics ("clean up
 branches", delegation, read-only intent) and has no ASK. We are regex-tiers + an
 LLM reviewer: strong on nuance, but regex can be hidden by wrapping/reordering,
-the LLM has latency + variance (nuanced 73%), and there is **no deterministic
+the LLM has latency + variance (nuanced 80.6% even after a contrast-pair pass —
+still imperfect), and there is **no deterministic
 floor** (`rm -rf /` rides on the model — the stock 9B let it through). Their
 strength is our structural gap; our strength is their semantic gap. A
 deterministic layer under the LLM gets both.

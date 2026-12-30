@@ -83,6 +83,29 @@ no separate registration needed.
 For `keybinds.allow` / `keybinds.deny` (manual allow/deny commands), see
 [TUI status indicator](#tui-status-indicator).
 
+## Settings menu
+
+Runtime settings live in `auto-mode-settings.json` (plugin root, git-ignored)
+and are edited from the **Auto-mode settings** menu in the TUI or the CLI —
+no config-file editing needed. A missing or broken file falls back to safe
+defaults with a warning (the plugin never locks you out). Changes apply on
+the next restart; the menu says so.
+
+- **Review timing**: model / reasoning variant, review timeout, max attempts,
+  retry delay, context timeout.
+- **Backstop**: max consecutive / total denials before escalating to you.
+- **Scope**: review every permission or only `ask` ones; allow in-project edits.
+- **Secret protection** (Yes/No, default **on**) — hard block on reading or
+  writing sensitive paths (`.env`, SSH keys, `*.pem`, credential files). Turn
+  it off for tasks that legitimately need credentials; the policy still
+  mentions secrets and the reviewer still weighs them.
+- **Safety level** (standard / strict / paranoid, default **standard**) —
+  `standard` keeps ASK; `strict` collapses ASK to DENY and fails closed on
+  unparseable commands; `paranoid` adds maximal conservatism to the reviewer
+  prompt. The deterministic guards below are unaffected by the level.
+- **Engine**: enabled, thinking, backend, binary/models dirs, model preset,
+  port, context size (see [Engine](#engine-bundled-llamacpp-reviewer)).
+
 ## Engine (bundled llama.cpp reviewer)
 
 The plugin can run reviews on its **own model**, independent of your
@@ -229,6 +252,37 @@ Tool outputs are also screened for prompt-injection patterns (`ignore
 previous instructions`, `curl … | bash`, credential exfiltration); matches
 get a warning prepended so the agent treats them as untrusted data.
 
+### Hybrid structural layer (deterministic guards)
+
+Inspired by [cc-safety-net](https://github.com/kenryu42/cc-safety-net): a
+deterministic structural layer *under* the LLM reviewer, so wrapping or
+reordering a command does not hide it from the guards. The LLM keeps the
+nuanced/ambiguous judgment; the floor catches what regex or the model can miss.
+
+- **Catastrophic floor** (always-on, not toggleable): recursive delete of
+  `/` or the home dir, destructive mutation of git control-plane (`.git`,
+  hooks), writes/deletes outside the project, and disk destruction (`dd
+  of=/dev/…`, `mkfs`, `chmod -R 777 /`) DENY **regardless of the LLM
+  verdict** — even if the reviewer says ALLOW.
+- **Structural normalizer**: a bounded tokenizer that unwraps
+  `bash -c` / `powershell -Command` bodies, splits on `&&`, `||`, `;`, pipes,
+  newlines and `$( … )` substitutions, and strips redundant quotes. The
+  guards and tiers run on every segment, so `git status && rm -rf /` is caught
+  like the bare command. Fail-open to the raw string on pathological input.
+- **Secret path-guard**: content access to `.env*`, `~/.ssh/`, `*.pem`,
+  `*.key`, credential files is hard-blocked across shell and file tools
+  (metadata-only `ls`/`stat` stays allowed). Toggleable via **Secret
+  protection** (default on).
+- **Audit / explain**: every verdict carries a `ruleId` + a short explain
+  trace (which rule fired, on which segment, why). Finalized decisions are
+  appended to `decisions.jsonl` (plugin root, git-ignored) with secret values
+  redacted and size/count retention; `bun run training/harvest.ts` turns real
+  decisions into labelled training rows (`training/data/harvested.jsonl`,
+  separate from the shipped dataset).
+
+Full design and acceptance criteria:
+[the hybrid plan](docs/superpowers/plans/2026-12-30-hybrid-structural-layer.md).
+
 ### Failure handling
 
 - Up to 3 review attempts with a 1-second delay between attempts and a 30s
@@ -285,6 +339,11 @@ For local development, point the package field at the local checkout:
 | `src/index.ts` | Server plugin: registers `permission.evaluate` + `tool.execute.after` (injection screen) hooks, fetches transcript/project context, runs the review (engine: single trained-format verdict; host model: two-stage) with denial backstop |
 | `src/tui.tsx` | TUI plugin: shows review-in-progress / needs-approval status in a top-right badge, plus manual allow/deny commands and keybindings |
 | `src/tiers.ts` | Command classification: auto-allow, auto-deny, or defer to LLM review (incl. in-project fast path) |
+| `src/catastrophic.ts` | Always-on catastrophic floor (rm-root/home, git control-plane, outside-project writes, disk destruction) — its DENY overrides the LLM verdict |
+| `src/secrets.ts` | Secret path-guard: hard block on content access to `.env`/keys/credentials across shell + file tools (toggleable, default on) |
+| `src/normalize.ts` | Bounded structural normalizer: unwraps shell wrappers, splits chains/substitutions so the guards run on every segment |
+| `src/audit.ts` | Explain traces, secret redaction, and retention for the audit log |
+| `src/decisions.ts` | Append-only `decisions.jsonl` persistence (the store Phase 5's harvest reads) |
 | `src/reviewPrompt.ts` | The trained single-verdict prompt format (system + user): canonical system prompt + request renderer, shared by the engine review path and `training/` |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, ALLOW/DENY/ASK parsing, and the verdict → stage-1 derivation for the engine path |
 | `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |

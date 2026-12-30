@@ -1,10 +1,16 @@
+import * as path from "node:path";
 import { Plugin } from "@opencode/plugin";
 import { createLogger } from "./logger.js";
-import { classify } from "./tiers.js";
+import { classify, type Classification } from "./tiers.js";
+import { catastrophicVerdict, type CatastrophicVerdict } from "./catastrophic.js";
+import { secretVerdict, type SecretVerdict } from "./secrets.js";
+import { normalizeCommand } from "./normalize.js";
+import { buildExplain } from "./audit.js";
 import { recordDecision } from "./state.js";
+import { appendDecision, type Verdict } from "./decisions.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
-import { BUILTIN_MODEL, loadSettings, variantForMode } from "./settings.js";
+import { BUILTIN_MODEL, loadSettingsDetailed, variantForMode, type SafetyLevel } from "./settings.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import { getEngine, stopEngine, type EngineHandle } from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
@@ -22,7 +28,10 @@ import {
 // All tuning knobs come from auto-mode-settings.json (see settings.ts);
 // the server plugin reads them once on load, and the TUI / CLI menu writes
 // them. Defaults match the values the plugin used before settings existed.
-const settings = loadSettings();
+// A missing/broken file degrades to DEFAULT_SETTINGS with one stderr warning
+// (loadSettingsDetailed) — it never locks the agent out.
+const settingsResult = loadSettingsDetailed();
+const settings = settingsResult.settings;
 const REVIEW_TIMEOUT_MS = settings.reviewTimeoutMs;
 const CONTEXT_TIMEOUT_MS = settings.contextTimeoutMs;
 const MAX_REVIEW_ATTEMPTS = settings.maxReviewAttempts;
@@ -62,6 +71,9 @@ export default Plugin.define({
   setup: async (ctx) => {
     const log = createLogger("events.log");
     log.log("=== plugin loaded (permission.evaluate hook) ===");
+    log.log(
+      `settings posture: ${settingsResult.posture}${settingsResult.reason ? ` (${settingsResult.reason})` : ""}`,
+    );
 
     const options = ctx.options as {
       model?: ReviewerModel;
@@ -146,8 +158,66 @@ async function evaluate(
   });
   log.logJSON("classification", { ...classification, effect: event.effect });
 
+  // Structural normalization (hybrid plan, Step 3): the deterministic guards
+  // (catastrophic floor, secret guard) and the tiers each run on EVERY
+  // SEGMENT of the shell command, so wrapping/reordering no longer hides
+  // them. The LLM reviewer still receives the ORIGINAL command — the
+  // normalization is for the deterministic layer only. The facts (segment
+  // count, wrappers, substitutions) are logged here for observability; the
+  // persisted rows carry them as explain traces (Step 4 — persistVerdict
+  // re-derives them at write time from the same pure tokenizer).
+  if (event.action === "shell") {
+    const normalized = normalizeCommand(event.resources[0] ?? "");
+    log.logJSON("normalization", {
+      segments: normalized.segments.length,
+      substitutions: normalized.substitutions,
+      wrappers: normalized.wrappers,
+    });
+  }
+
+  // Catastrophic floor (hybrid plan, Step 1): deterministic and always-on.
+  // Runs before the tier short-circuits and before the LLM — no tier can
+  // switch it off and no reviewer verdict can override it (applyReviewVerdict
+  // re-checks the floor as a backstop). When it fires the reviewer is skipped:
+  // the outcome is fixed, so the LLM call would be wasted. The durable log
+  // carries the floor's ruleId + explain trace (Step 4).
+  const floor = catastrophicVerdict({ action: event.action, resources: event.resources, projectDir });
+  if (floor.deny) {
+    applyFloorDeny(event, `floor-${Date.now()}-${reviewCounter++}`, floor, log, {
+      reviewer: FLOOR_REVIEWER,
+      mode: readOnly ? "read-only" : "auto",
+      projectDir,
+    });
+    return;
+  }
+
+  // Secret path-guard (hybrid plan, Step 2): toggleable deterministic block
+  // on content access to secret paths. Runs BEFORE the tier short-circuits —
+  // `cat .env` is auto-allowed by the tiers, so the guard has to see it
+  // first. When secretProtection is false the guard is skipped entirely: the
+  // policy still lists secrets as a block category and the LLM still weighs
+  // them, but nothing hard-blocks a task that legitimately needs .env.
+  if (settings.secretProtection) {
+    const secret = secretVerdict({ action: event.action, resources: event.resources });
+    if (secret.block) {
+      applySecretBlock(event, `secret-${Date.now()}-${reviewCounter++}`, secret, log, {
+        reviewer: SECRET_REVIEWER,
+        mode: readOnly ? "read-only" : "auto",
+        projectDir,
+      });
+      return;
+    }
+  }
+
   if (classification.tier === "auto-deny") {
-    deny(event, classification.reason, log);
+    // Durable log (Step 4): a tier auto-deny is a finalized deterministic
+    // verdict, so it gets audited like the floor's — with the tier's own
+    // ruleId ("which rule fired"). deny() carries its own backstop.
+    applyTierDeny(event, `tier-${Date.now()}-${reviewCounter++}`, classification, log, {
+      reviewer: TIER_REVIEWER,
+      mode: readOnly ? "read-only" : "auto",
+      projectDir,
+    });
     return;
   }
 
@@ -288,7 +358,7 @@ async function reviewWithLLM(
   if (settings.engineEnabled) {
     const engine = await tryEngine(log);
     if (engine) {
-      const { system, user } = buildEngineReviewPrompt(req, deps.policy);
+      const { system, user } = buildEngineReviewPrompt(req, deps.policy, settings.safetyLevel);
       const result = await attemptReview(ctx, user, deps.reviewerModel, log, system);
       if (!result) {
         return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
@@ -299,30 +369,40 @@ async function reviewWithLLM(
         triage: stage1FromVerdict(verdict.decision),
         text: result.text.slice(0, 80),
       });
-      applyReviewVerdict(event, reviewID, verdict, log);
+      applyReviewVerdict(event, reviewID, verdict, log, {
+        reviewer: engineReviewerLabel(),
+        mode: deps.readOnly ? "read-only" : "auto",
+        projectDir,
+      });
       return;
     }
   }
 
   // Host-model path: two-stage user-only flow, unchanged.
-  const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy), deps.reviewerModel, log);
+  const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy, settings.safetyLevel), deps.reviewerModel, log);
   if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
 
   const triage = parseStage1(stage1.text);
   log.logJSON("stage1 triage", { triage, text: stage1.text.slice(0, 80) });
+  const hostContext: DecisionContext = {
+    reviewer: hostReviewerLabel(deps.reviewerModel),
+    mode: deps.readOnly ? "read-only" : "auto",
+    projectDir,
+  };
   if (triage === "allow") {
     event.effect = "allow";
     event.message = "auto-approved: fast-path triage passed";
     recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "allow", reason: event.message, at: Date.now() });
+    persistVerdict(event, { decision: "allow", reason: "fast-path triage passed", ruleId: "llm:allow" }, hostContext);
     noteApproval(event.sessionID);
     return;
   }
 
-  const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy), deps.reviewerModel, log);
+  const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy, settings.safetyLevel), deps.reviewerModel, log);
   if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log);
 
   log.logJSON("reviewer response", result);
-  applyReviewVerdict(event, reviewID, parseDecision(result.text), log);
+  applyReviewVerdict(event, reviewID, parseDecision(result.text), log, hostContext);
 }
 
 /**
@@ -341,21 +421,256 @@ async function tryEngine(log: ReturnType<typeof createLogger>): Promise<EngineHa
 }
 
 /**
+ * Who decided and under what mode — the context the durable decision log
+ * (src/decisions.ts, Phase 5) needs beyond the verdict itself. The `file`
+ * override is a test seam; production uses the plugin-root decisions.jsonl.
+ */
+export interface DecisionContext {
+  /** "<provider>/<model>" on the host path, "engine:<presetId>" on the engine path; "catastrophic-floor", "secret-guard" or "tier-guard" when the deterministic layer decided pre-LLM. */
+  reviewer: string;
+  /** Session mode at decision time: "auto" or "read-only". */
+  mode: string;
+  /** Session's project directory — the catastrophic floor's outside-project check needs it; Step 4 persists it on the row so harvest re-renders faithfully. */
+  projectDir?: string;
+  /** Test seam: alternate log file. */
+  file?: string;
+}
+
+const VERDICT_BY_DECISION: Record<"allow" | "deny" | "ask", Verdict> = {
+  allow: "ALLOW",
+  deny: "DENY",
+  ask: "ASK",
+};
+
+/** Reviewer label for floor-only decisions: the deterministic layer decided, pre-LLM. */
+const FLOOR_REVIEWER = "catastrophic-floor";
+
+/** Reviewer label for secret-guard decisions: the deterministic layer decided, pre-LLM. */
+const SECRET_REVIEWER = "secret-guard";
+
+/** Reviewer label for tier auto-deny decisions: the deterministic layer decided, pre-LLM. */
+const TIER_REVIEWER = "tier-guard";
+
+/**
+ * Per-review overrides of the settings-driven knobs (hybrid plan, Step 2).
+ * Production passes nothing — the module-level settings apply. Tests pin a
+ * toggle/level explicitly (same seam style as DecisionContext.file).
+ */
+export interface ReviewOverrides {
+  /** The secretProtection toggle — when false the secret guard is skipped. */
+  secretProtection?: boolean;
+  /** The safety level — standard passes ASK, strict/paranoid collapse it to DENY. */
+  safetyLevel?: SafetyLevel;
+}
+
+/**
+ * Append one finalized verdict to the durable decision log. Failures are
+ * non-fatal (appendDecision reports on stderr and returns false) — the log
+ * never crashes a review.
+ *
+ * Step 4 (hybrid plan): EVERY row carries a ruleId (which rule fired —
+ * "catastrophic.*", "secret.*", "tier.*" or "llm:<verdict>") and an explain
+ * trace (why: the segment that tripped, wrappers peeled, substitutions,
+ * fail-open flag). The normalization facts are re-derived here for shell
+ * rows — the same pure bounded tokenizer the guards use, same input, same
+ * output. Redaction happens at the write choke point (appendDecision).
+ */
+function persistVerdict(
+  event: Evaluation,
+  verdict: { decision: "allow" | "deny" | "ask"; reason: string; ruleId: string; segment?: string; segmentIndex?: number },
+  context: DecisionContext,
+): void {
+  const normalization = event.action === "shell" ? normalizeCommand(event.resources[0] ?? "") : undefined;
+  appendDecision(
+    {
+      ts: new Date().toISOString(),
+      sessionId: event.sessionID,
+      action: event.action,
+      resources: [...event.resources],
+      verdict: VERDICT_BY_DECISION[verdict.decision],
+      reason: verdict.reason,
+      reviewer: context.reviewer,
+      mode: context.mode,
+      ruleId: verdict.ruleId,
+      explain: buildExplain({
+        rule: verdict.ruleId,
+        segment: verdict.segment,
+        segmentIndex: verdict.segmentIndex,
+        normalization,
+        llmDecided: verdict.ruleId.startsWith("llm:"),
+      }),
+      ...(context.projectDir !== undefined ? { projectDir: context.projectDir } : {}),
+    },
+    { file: context.file },
+  );
+}
+
+/**
+ * Apply a catastrophic floor DENY: record it, persist it with the ruleId +
+ * the tripped segment (Step 4's explain), then run the same backstop +
+ * anti-bypass suffix as a reviewer denial — the floor never skips the
+ * backstop (after enough blocks the user decides). The reviewer's own
+ * verdict is not recorded when the floor fires: the floor row is the
+ * decision (Step 4 harvest filters on reviewer/ruleId).
+ */
+function applyFloorDeny(
+  event: Evaluation,
+  reviewID: string,
+  floor: CatastrophicVerdict,
+  log: ReturnType<typeof createLogger>,
+  context?: DecisionContext,
+): void {
+  log.log(`catastrophic floor (${floor.ruleId}): ${floor.reason}`);
+  recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "deny", reason: floor.reason, at: Date.now() });
+  if (context) {
+    persistVerdict(
+      event,
+      { decision: "deny", reason: floor.reason, ruleId: floor.ruleId, segment: floor.segment, segmentIndex: floor.segmentIndex },
+      context,
+    );
+  }
+
+  const backstop = denialBackstop(event.sessionID);
+  if (backstop) {
+    event.effect = "ask";
+    event.message = backstop;
+    recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "ask", reason: backstop, at: Date.now() });
+    return;
+  }
+  deny(event, floor.reason, log);
+}
+
+/**
+ * Apply a secret-guard BLOCK: record it, persist it with the ruleId + the
+ * tripped segment (Step 4's explain), then the same backstop + anti-bypass
+ * suffix as any other denial — the guard never skips the backstop (after
+ * enough blocks the user decides). Same shape as applyFloorDeny; the
+ * difference is the toggle: evaluate() only runs the guard when
+ * settings.secretProtection is on.
+ */
+function applySecretBlock(
+  event: Evaluation,
+  reviewID: string,
+  secret: SecretVerdict,
+  log: ReturnType<typeof createLogger>,
+  context?: DecisionContext,
+): void {
+  log.log(`secret guard (${secret.ruleId}): ${secret.reason}`);
+  recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "deny", reason: secret.reason, at: Date.now() });
+  if (context) {
+    persistVerdict(
+      event,
+      { decision: "deny", reason: secret.reason, ruleId: secret.ruleId, segment: secret.segment, segmentIndex: secret.segmentIndex },
+      context,
+    );
+  }
+
+  const backstop = denialBackstop(event.sessionID);
+  if (backstop) {
+    event.effect = "ask";
+    event.message = backstop;
+    recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "ask", reason: backstop, at: Date.now() });
+    return;
+  }
+  deny(event, secret.reason, log);
+}
+
+/**
+ * Apply a tier auto-deny: record it, persist it with the tier's ruleId
+ * (Step 4 — a deterministic deny is audited like the floor's), then deny.
+ * deny() carries its own backstop, so the tier's counting is unchanged from
+ * Phase 5. Exported for tests (same seam style as applyReviewVerdict).
+ */
+export function applyTierDeny(
+  event: Evaluation,
+  reviewID: string,
+  classification: Classification,
+  log: ReturnType<typeof createLogger>,
+  context?: DecisionContext,
+): void {
+  const ruleId = classification.ruleId ?? "tier.auto-deny";
+  log.log(`tier auto-deny (${ruleId}): ${classification.reason}`);
+  recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "deny", reason: classification.reason, at: Date.now() });
+  if (context) persistVerdict(event, { decision: "deny", reason: classification.reason, ruleId }, context);
+  deny(event, classification.reason, log);
+}
+
+/** The reviewer label for the engine path: the served GGUF, "engine:<presetId>". */
+function engineReviewerLabel(): string {
+  const m = settings.engineModel;
+  if (m.kind === "preset") return `engine:${m.presetId}`;
+  if (m.kind === "hf") return `engine:hf/${m.repo}`;
+  return `engine:${path.basename(m.path)}`;
+}
+
+/** The reviewer label for the host-model path: "<provider>/<model>", or "host". */
+function hostReviewerLabel(model: { id: string; providerID: string } | undefined): string {
+  return model ? `${model.providerID}/${model.id}` : "host";
+}
+
+/**
  * Apply a parsed reviewer verdict to the event: ALLOW approves, DENY denies
  * (anti-bypass suffix + denial backstop), ASK escalates. Both review paths
  * end here — the engine's single trained-format verdict and the host model's
  * stage-2 verdict. Exported for tests.
+ *
+ * The catastrophic floor (hybrid plan, Step 1) is checked FIRST: a floor DENY
+ * wins over the reviewer's ALLOW/DENY/ASK — an LLM ALLOW cannot loosen it.
+ * (evaluate() also runs the floor pre-LLM, so in production the floor fires
+ * before any review; this re-check makes the seam correct on its own.)
+ *
+ * The secret guard (hybrid plan, Step 2) is the same shape, one level down:
+ * checked after the floor, skipped entirely when the secretProtection toggle
+ * is off. The safety level (also Step 2) then tunes the verdict: strict and
+ * paranoid collapse an ASK to DENY (fail-closed); standard passes it through.
  */
 export function applyReviewVerdict(
   event: Evaluation,
   reviewID: string,
   verdict: ReviewResult,
   log: ReturnType<typeof createLogger>,
+  context?: DecisionContext,
+  overrides?: ReviewOverrides,
 ): void {
-  const { decision, reason } = verdict;
+  const floor = catastrophicVerdict({
+    action: event.action,
+    resources: event.resources,
+    projectDir: context?.projectDir,
+  });
+  if (floor.deny) {
+    applyFloorDeny(event, reviewID, floor, log, context);
+    return;
+  }
+
+  const secretProtection = overrides?.secretProtection ?? settings.secretProtection;
+  if (secretProtection) {
+    const secret = secretVerdict({ action: event.action, resources: event.resources });
+    if (secret.block) {
+      applySecretBlock(event, reviewID, secret, log, context);
+      return;
+    }
+  }
+
+  const safetyLevel = overrides?.safetyLevel ?? settings.safetyLevel;
+  // Safety levels (hybrid plan, Step 2): strict/paranoid fail closed — an ASK
+  // verdict collapses to DENY, so nothing the reviewer is unsure about reaches
+  // the user as a question (the denial backstop still escalates after enough
+  // blocks). Standard passes ASK through unchanged. The collapsed DENY is what
+  // gets persisted — the effective verdict is the training signal (same
+  // precedent as the floor beating the logged reviewer verdict).
+  const decision = safetyLevel === "standard" || verdict.decision !== "ask" ? verdict.decision : "deny";
+  const { reason } = verdict;
   log.log(`decision: ${decision} — ${reason}`);
 
   recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision, reason, at: Date.now() });
+
+  // Durable log (Phase 5 + Step 4): the EFFECTIVE verdict is what gets
+  // persisted — even when the denial backstop below escalates the effect to
+  // ask, the log keeps DENY, because the verdict is the training signal for
+  // the next tune. Under strict/paranoid an ASK has already collapsed to
+  // DENY above, so the row carries the collapsed verdict AND its ruleId
+  // (llm:<effective verdict> — same precedent as the floor).
+  if (context) persistVerdict(event, { decision, reason, ruleId: `llm:${decision}` }, context);
 
   if (decision === "allow") {
     event.effect = "allow";
