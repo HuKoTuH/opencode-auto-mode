@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, withTimeout, type Evaluation } from "./index.js";
 import { readDecisionLog } from "./decisions.js";
 import { FAIL_OPEN_FACT, type ExplainTrace } from "./audit.js";
 import { classify } from "./tiers.js";
@@ -55,6 +55,29 @@ describe("reviewGenerate", () => {
     );
     assert.equal(out, "c");
     assert.deepEqual(prompts, ["user"]);
+  });
+
+  it("passes the abort signal to the engine chat so a timeout can stop the generation", async () => {
+    const controller = new AbortController();
+    let seen: AbortSignal | undefined;
+    const engine = { chat: async (_p: string, _s?: string, sig?: AbortSignal) => { seen = sig; return "ALLOW: e"; } };
+    const out = await reviewGenerate(true, engine, async () => ({ text: "c" }), "p", undefined, controller.signal);
+    assert.equal(out, "ALLOW: e");
+    assert.equal(seen, controller.signal);
+  });
+});
+
+describe("withTimeout", () => {
+  it("aborts the controller when the timeout fires (the engine fetch stops with it)", async () => {
+    const controller = new AbortController();
+    const never = new Promise<string>(() => {});
+    await assert.rejects(() => withTimeout(never, 5, controller), /timed out after 5ms/);
+    assert.equal(controller.signal.aborted, true);
+  });
+  it("leaves the controller untouched when the promise settles first", async () => {
+    const controller = new AbortController();
+    assert.equal(await withTimeout(Promise.resolve("ok"), 1000, controller), "ok");
+    assert.equal(controller.signal.aborted, false);
   });
 });
 

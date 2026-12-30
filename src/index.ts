@@ -734,15 +734,22 @@ export function servedModelFromError(message: string): string | undefined {
  * `system` is the trained-format system prompt (src/reviewPrompt.ts), sent
  * with the engine review path as a system+user pair in one chat() call. The
  * host path takes a single prompt string, so it ignores `system`.
+ *
+ * `signal` aborts the generation when the review times out (attemptReview
+ * owns the controller). Only the engine path is abortable: upstream
+ * generate.text takes no signal, so a timed-out host generation keeps
+ * running — the engine path is the one that holds the single llama-server
+ * slot, so that is where the zombie risk lives.
  */
 export async function reviewGenerate(
   useEngine: boolean,
-  engine: { chat(prompt: string, system?: string): Promise<string> } | undefined,
+  engine: { chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string> } | undefined,
   ctxGenerate: (prompt: string) => Promise<{ text: string }>,
   prompt: string,
   system?: string,
+  signal?: AbortSignal,
 ): Promise<string> {
-  if (useEngine && engine) return engine.chat(prompt, system);
+  if (useEngine && engine) return engine.chat(prompt, system, signal);
   return (await ctxGenerate(prompt)).text;
 }
 
@@ -755,6 +762,11 @@ async function attemptReview(
 ): Promise<{ text: string } | undefined> {
   let model = reviewerModel;
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
+    // Fresh controller per attempt: when withTimeout fires it aborts the
+    // controller, which aborts the engine fetch — llama-server stops the
+    // generation on client disconnect, so a timed-out review frees the
+    // server's single slot instead of leaving a zombie generation behind.
+    const controller = new AbortController();
     try {
       // Engine path: the local server ignores the model argument, and its
       // errors carry no "currently serving" hint, so the servedModelFromError
@@ -770,8 +782,10 @@ async function attemptReview(
           (p) => ctx.generate.text({ prompt: p, model: model ?? null }),
           prompt,
           system,
+          controller.signal,
         ),
         REVIEW_TIMEOUT_MS,
+        controller,
       );
       return { text };
     } catch (err) {
@@ -792,9 +806,18 @@ async function attemptReview(
   return undefined;
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+/**
+ * Rejects after `ms` unless the promise settles first. When a `controller` is
+ * given, the timeout aborts it so the caller can stop the underlying fetch
+ * (engine chat) instead of letting the generation run on as a zombie.
+ * Exported for tests.
+ */
+export function withTimeout<T>(promise: Promise<T>, ms: number, controller?: AbortController): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+    const timer = setTimeout(() => {
+      controller?.abort();
+      reject(new Error(`timed out after ${ms}ms`));
+    }, ms);
     promise.then(
       (value) => {
         clearTimeout(timer);

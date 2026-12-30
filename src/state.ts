@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 export type DecisionKind = "reviewing" | "allow" | "deny" | "ask";
@@ -16,7 +17,10 @@ export interface DecisionRecord {
   resources?: string[];
 }
 
-export const STATE_FILE = "/tmp/opencode-auto-mode/state.json";
+// os.tmpdir(), not a "/tmp/..." literal: on Windows "/tmp" resolves to the
+// current drive root, not a real temp dir (same convention as logger.ts, and
+// the state file lives outside the project like the log does).
+export const STATE_FILE = path.join(os.tmpdir(), "opencode-auto-mode", "state.json");
 
 const MAX_AGE_MS = 10 * 60 * 1000;
 
