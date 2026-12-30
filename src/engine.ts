@@ -173,7 +173,13 @@ export async function ensureModel(
 }
 
 export interface EngineHandle {
-  chat(prompt: string): Promise<string>;
+  /**
+   * One chat call. `system` is the trained-format system prompt
+   * (src/reviewPrompt.ts): the engine review path sends system + user turns
+   * in a single call; without it the prompt is user-only (smoke scripts and
+   * the two-stage fallback, which predates the trained format).
+   */
+  chat(prompt: string, system?: string): Promise<string>;
   stop(): void;
 }
 
@@ -208,12 +214,18 @@ export async function startEngine(
   }
   log("engine: llama-server healthy");
   return {
-    async chat(prompt: string): Promise<string> {
+    async chat(prompt: string, system?: string): Promise<string> {
       const res = await fetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          messages: [{ role: "user", content: prompt }],
+          // Trained single-verdict format: system + user turns
+          // (src/reviewPrompt.ts). User-only prompts stay valid for the
+          // smoke scripts and the two-stage fallback.
+          messages: [
+            ...(system ? [{ role: "system", content: system }] : []),
+            { role: "user", content: prompt },
+          ],
           temperature: 0,
           stream: false,
           // llama-server ignores unknown kwargs, so this is harmless for

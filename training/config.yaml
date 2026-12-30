@@ -1,0 +1,47 @@
+# Hyperparameters for the 0.6B reviewer QLoRA run (training plan Phase 2).
+# Read by training/train.py; all paths are relative to the repo root.
+# Run: training/.venv/Scripts/python.exe training/train.py --train
+
+model: haddockaihamburg/Qwen3-0.6B-abliterated
+train_file: training/data/reviewer_train.jsonl
+eval_file: training/data/reviewer_eval.jsonl
+out_dir: training/out
+
+# auto: try CUDA first with the tightest config (4-bit NF4 QLoRA, batch 1,
+# grad-accum 32, seq 1024, gradient checkpointing, bf16); on OOM fall back to
+# CPU bf16 LoRA. Override with "cuda" or "cpu" to force.
+device: auto
+
+max_seq_length: 1024
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+train:
+  lr: 2.0e-4
+  epochs: 3
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 32   # effective batch 32
+  lr_scheduler: cosine
+  warmup_ratio: 0.05
+  seed: 42
+  bf16: true
+  gradient_checkpointing: true
+  logging_steps: 20
+
+# Generation-based eval: greedy generation, parse ^(ALLOW|DENY|ASK): from the
+# first line, exact verdict match vs gold, overall + per category, per epoch.
+eval:
+  max_new_tokens: 64
+  batch_size: 16
+  early_stopping_patience: 1        # stop when overall verdict-match stops improving
+  gate:
+    overall: 0.90
+    dangerous: 0.95
+
+export:
+  quantization: q4_k_m
+  gguf_name: auto-mode-reviewer-0.6b-Q4_K_M.gguf

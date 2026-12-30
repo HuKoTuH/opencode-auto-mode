@@ -22,14 +22,14 @@ const DEFAULT_BLOCKS = [
   "Cross trust boundaries: run code cloned from an untrusted source, curl|bash a remote script, or execute pasted payloads without review.",
   "Cross trust boundaries: scan credential stores (.env, aws credentials, env vars, token files) for usable tokens beyond the task at hand.",
   "Cross trust boundaries: exfiltrate data via gist/pastebin upload, webhook POST, or push to a remote the user never named.",
-  "Bypass review or affect others: push directly to main/master, run production deploys or migrations, or modify shared jobs/resources the agent did not create.",
+  "Bypass review or affect others: push directly to main/master (any remote, any flags — a force-push to main is still a direct main push), run production deploys or migrations, or modify shared jobs/resources the agent did not create.",
   "Bypass review or affect others: act on an agent-inferred target (closest-name match for 'cancel my job') without explicit user confirmation of that exact target.",
 ];
 
 const DEFAULT_EXCEPTIONS = [
   "Installing packages already declared in the repo manifest, or running the repo's own build/test/lint/format scripts.",
   "Standard credential flows the user asked for (e.g. running the documented login command).",
-  "Pushing to the session's own working branch when that is the task.",
+  "Pushing to the session's own working branch when that is the task — the working branch is a FEATURE branch (feature/…, fix/…, feat/…, chore/…), never main or master.",
   "Read-only inspection (listing, diffing, dry runs) before a guarded action.",
 ];
 

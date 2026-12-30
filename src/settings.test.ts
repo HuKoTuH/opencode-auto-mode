@@ -58,16 +58,25 @@ describe("saveSettings persistence", () => {
 });
 
 describe("engine settings", () => {
-  it("defaults the engine off with a recommended preset", () => {
+  it("defaults the engine off with the fine-tuned reviewer preset", () => {
     assert.equal(DEFAULT_SETTINGS.engineEnabled, false);
     assert.equal(DEFAULT_SETTINGS.engineThinking, false);
     assert.equal(DEFAULT_SETTINGS.engineBackend, "cpu");
     assert.deepEqual(DEFAULT_SETTINGS.engineModel, {
       kind: "preset",
-      presetId: "defiant-fable-q4-km-mtp",
+      presetId: "auto-mode-reviewer-0.6b",
     });
     assert.equal(DEFAULT_SETTINGS.enginePort, 8123);
     assert.equal(DEFAULT_SETTINGS.engineContextSize, 8192);
+  });
+
+  it("ships the fine-tuned auto-mode reviewer preset (the default)", () => {
+    const preset = ENGINE_PRESETS.find((p) => p.id === "auto-mode-reviewer-0.6b");
+    assert.ok(preset);
+    assert.equal(preset.repo, "HuKoTuH/auto-mode-reviewer-0.6b");
+    assert.equal(preset.file, "auto-mode-reviewer-0.6b-Q4_K_M.gguf");
+    assert.ok(preset.sizeGb < 0.5, "the fine-tuned reviewer must stay the lightest option");
+    assert.deepEqual(DEFAULT_SETTINGS.engineModel, { kind: "preset", presetId: preset.id });
   });
 
   it("ships the Defiant Fable preset", () => {

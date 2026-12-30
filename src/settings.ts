@@ -25,8 +25,16 @@ export interface EnginePreset {
 
 export const ENGINE_PRESETS: EnginePreset[] = [
   {
+    id: "auto-mode-reviewer-0.6b",
+    label: "auto-mode reviewer 0.6B (fine-tuned)",
+    repo: "HuKoTuH/auto-mode-reviewer-0.6b",
+    file: "auto-mode-reviewer-0.6b-Q4_K_M.gguf",
+    sizeGb: 0.36,
+    blurb: "Fine-tuned for strict permission review; passes the 6/6+2/2 gate; ~36x faster than 4B.",
+  },
+  {
     id: "defiant-fable-q4-km-mtp",
-    label: "Defiant Fable 9B Q4_K_M MTP (recommended)",
+    label: "Defiant Fable 9B Q4_K_M MTP (strongest general-purpose)",
     repo: "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF",
     file: "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q4_K_M.gguf",
     sizeGb: 6.5,
@@ -137,7 +145,7 @@ export const DEFAULT_SETTINGS: AutoModeSettings = {
   engineBackend: "cpu",
   engineBinaryDir: "",
   engineModelsDir: "",
-  engineModel: { kind: "preset", presetId: "defiant-fable-q4-km-mtp" },
+  engineModel: { kind: "preset", presetId: "auto-mode-reviewer-0.6b" },
   enginePort: 8123,
   engineContextSize: 8192,
 };

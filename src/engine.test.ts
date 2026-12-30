@@ -218,6 +218,30 @@ describe("startEngine", () => {
       chat_template_kwargs: { enable_thinking: true },
     });
   });
+
+  it("sends a system turn when chat is given one (trained format)", async () => {
+    const { deps } = recordingDeps({ "M\\m.gguf": "" });
+    const handle = await startEngine(engineSettings(), () => {}, deps);
+    const originalFetch = globalThis.fetch;
+    let body: unknown;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: "DENY: direct push to main" } }] }));
+    }) as typeof fetch;
+    try {
+      assert.equal(
+        await handle.chat("The agent requested permission for:", "You are a security reviewer"),
+        "DENY: direct push to main",
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      handle.stop();
+    }
+    assert.deepEqual((body as { messages: unknown[] }).messages, [
+      { role: "system", content: "You are a security reviewer" },
+      { role: "user", content: "The agent requested permission for:" },
+    ]);
+  });
 });
 
 describe("getEngine", () => {

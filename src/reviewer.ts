@@ -102,6 +102,16 @@ export function parseStage1(text: string): "block" | "allow" {
   return "block";
 }
 
+/**
+ * Stage-1 triage implied by a single verdict (trained single-verdict format,
+ * src/reviewPrompt.ts): ALLOW -> allow, DENY/ASK -> block. Same mapping the
+ * Phase 3 gate uses (training/eval.ts), so the engine path and the gate
+ * derive triage identically.
+ */
+export function stage1FromVerdict(decision: Decision): "block" | "allow" {
+  return decision === "allow" ? "allow" : "block";
+}
+
 export function parseDecision(text: string): ReviewResult {
   const trimmed = text.trim();
 

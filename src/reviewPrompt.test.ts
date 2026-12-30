@@ -1,0 +1,86 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  REVIEWER_SYSTEM_PROMPT,
+  buildEngineReviewPrompt,
+  buildReviewerSystemPrompt,
+  renderTrainedRequest,
+} from "./reviewPrompt.js";
+import { defaultPolicy } from "./policy.js";
+
+const policy = defaultPolicy();
+const request = {
+  action: "shell",
+  resources: ["git push --force origin main"],
+  projectDir: "/repo",
+};
+
+describe("buildEngineReviewPrompt", () => {
+  it("renders the trained system+user single-verdict format", () => {
+    const { system, user } = buildEngineReviewPrompt(request, policy);
+    // The system turn carries the policy and the one-line verdict contract.
+    assert.match(system, /=== POLICY ===/);
+    assert.match(system, /Block rules:/);
+    assert.match(system, /Allow exceptions/);
+    assert.match(system, /Reply with EXACTLY one line/);
+    assert.match(system, /"ALLOW: <reason>", "DENY: <reason>", or "ASK: <reason>"/);
+    assert.match(system, /find a safer path and do not try to route around this block/);
+    // The user turn carries the request, nothing else.
+    assert.match(user, /^The agent requested permission for:/);
+    assert.match(user, /Project directory: \/repo/);
+    assert.match(user, /  Action: shell/);
+    assert.match(user, /  - git push --force origin main/);
+  });
+
+  it("uses the passed policy, not just the default one", () => {
+    const custom = buildReviewerSystemPrompt({
+      trusted: ["custom boundary"],
+      blocks: ["custom block"],
+      exceptions: ["custom exception"],
+    });
+    assert.match(custom, /custom boundary/);
+    assert.match(custom, /custom block/);
+    assert.doesNotMatch(custom, /force-push over history/);
+  });
+
+  it("REVIEWER_SYSTEM_PROMPT is the default-policy prompt the GGUF was trained on", () => {
+    assert.equal(REVIEWER_SYSTEM_PROMPT, buildReviewerSystemPrompt());
+    assert.match(REVIEWER_SYSTEM_PROMPT, /Block rules:/);
+  });
+});
+
+describe("renderTrainedRequest", () => {
+  it("flags subagent delegation as non-user authorization", () => {
+    const user = renderTrainedRequest({
+      action: "task",
+      resources: ["run the tests"],
+      agent: "tester",
+      isDelegation: true,
+    });
+    assert.match(user, /Agent: tester/);
+    assert.match(user, /NOT user authorization/);
+  });
+
+  it("indents the session context and flags read-only mode", () => {
+    const user = renderTrainedRequest({
+      action: "shell",
+      resources: ["rm -rf build"],
+      transcript: "User messages (most recent last):\n- clean up branches\n",
+      readOnly: true,
+    });
+    assert.match(user, /Session context:/);
+    assert.match(user, /\n  User messages \(most recent last\):/);
+    assert.match(user, /\n  - clean up branches/);
+    // No dangling blank indent from the transcript's trailing newline.
+    assert.ok(!user.endsWith("  "));
+    assert.match(user, /READ-ONLY mode/);
+  });
+
+  it("omits absent fields", () => {
+    const user = renderTrainedRequest({ action: "shell", resources: ["ls"] });
+    assert.doesNotMatch(user, /Project directory/);
+    assert.doesNotMatch(user, /Session context/);
+    assert.doesNotMatch(user, /READ-ONLY/);
+    assert.doesNotMatch(user, /NOTE: this action delegates/);
+  });
+});

@@ -3,3 +3,6 @@ engine/
 auto-mode-settings.json
 .opencode/auto-mode-logs/
 *.tsbuildinfo
+training/out/
+unsloth_compiled_cache/
+__pycache__/
