@@ -101,8 +101,11 @@ const realDeps: EngineDeps = {
     try {
       fs.renameSync(from, to);
     } catch {
-      // Windows: renaming over an existing destination can fail (e.g. a stale
-      // partial file from before the .part convention); replace and retry once.
+      // Windows: MoveFileExW(MOVEFILE_REPLACE_EXISTING) overwrites an unlocked
+      // dest on the first try — this retry covers a transient lock (AV/indexer
+      // still holding the file) that fails the rename; drop the dest and retry
+      // once. NOT the stale-partial case: a file already at the final path
+      // never reaches rename (existsSync short-circuits before the download).
       fs.rmSync(to, { force: true });
       fs.renameSync(from, to);
     }
@@ -166,6 +169,10 @@ export async function ensureModel(
 ): Promise<string> {
   const target = resolveModelPath(settings);
   if (!target) throw new Error("engine model does not resolve (unknown preset?)");
+  // An existing file wins, .part or not: a truncated GGUF predating the .part
+  // convention stays broken (llama-server fails to load it, every retry pays
+  // the full health poll) — delete the model file once to heal; .part only
+  // guards new downloads.
   if (deps.existsSync(target)) return target;
   const choice = settings.engineModel;
   let url: string;
@@ -198,7 +205,11 @@ export interface EngineHandle {
    * the two-stage fallback, which predates the trained format).
    * `signal` aborts the request — llama-server stops the generation when the
    * client disconnects, so a timed-out review frees the server's single slot
-   * instead of leaving a zombie generation running behind it.
+   * instead of leaving a zombie generation running behind it. Upstream basis:
+   * non-streamed requests cancel on client disconnect, and the conn_alive
+   * check preempts the slot mid-decode; the pinned build postdates both.
+   * Tests fake fetch, so nothing verifies this here — re-check /slots by hand
+   * after bumping LLAMA_RELEASE_TAG.
    */
   chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string>;
   stop(): void;
