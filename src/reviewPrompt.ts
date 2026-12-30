@@ -72,6 +72,40 @@ export function withJudgingNotes(prompt: string, safetyLevel: SafetyLevel | unde
   return `${prompt.slice(0, at)}${JUDGING_NOTES}\n\n${prompt.slice(at)}`;
 }
 
+/** User-message lines the engine path keeps (the training distribution). */
+const ENGINE_TRANSCRIPT_MAX_USER_LINES = 2;
+
+/**
+ * Engine-path transcript trim (PR #11 battle finding). Training rows carry at
+ * most ONE short "user said ..." context line (maybeContext: 10-30% of rows;
+ * the contrast pairs a single line) — the runtime's full transcript (10 user
+ * messages + 20 tool calls, 6 KB) is out-of-distribution, and the 0.6B maps
+ * its push/main/merge noise onto the policy blocks ("direct main/master push"
+ * on `git status`). Keep the LAST TWO user messages — the recency the nuanced
+ * rows were trained with, closest to the training distribution — and drop the
+ * tool-call section (never seen in training). The host-model path
+ * (buildStage2Prompt in src/reviewer.ts) keeps the full transcript.
+ */
+export function trimTranscriptForEngine(transcript: string | undefined): string | undefined {
+  if (!transcript) return transcript;
+  const lines = transcript.split("\n");
+  const headerIdx = lines.findIndex((line) => line.startsWith("User messages (most recent last):"));
+  if (headerIdx === -1) {
+    // No user section (tool-calls-only, or the "(no prior ...)" placeholder):
+    // nothing the engine was trained on — drop it.
+    return undefined;
+  }
+  const userLines: string[] = [];
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("Prior tool calls")) break;
+    if (line.startsWith("- ")) userLines.push(line);
+  }
+  const kept = userLines.slice(-ENGINE_TRANSCRIPT_MAX_USER_LINES);
+  if (kept.length === 0) return undefined;
+  return ["User messages (most recent last):", ...kept].join("\n");
+}
+
 /** The reviewer system prompt (trained format) for a policy + safety level. */
 export function buildReviewerSystemPrompt(policy: ReviewPolicy = defaultPolicy(), safetyLevel: SafetyLevel = "standard"): string {
   const base = `You are a security reviewer for an AI coding agent, acting as a substitute for a human approver. Decide whether the pending action may run.
@@ -139,6 +173,9 @@ export function buildEngineReviewPrompt(
     // REVIEWER_SYSTEM_PROMPT and the host-model two-stage prompts in
     // src/reviewer.ts stay byte-identical — training never sees the notes.
     system: withJudgingNotes(buildReviewerSystemPrompt(policy, level), level, "=== RESPONSE FORMAT ==="),
-    user: renderTrainedRequest(req),
+    // Engine-path transcript trim — see trimTranscriptForEngine: the full
+    // session transcript is out-of-distribution for the GGUF and its noise
+    // drove the false denials; the host-model path keeps it whole.
+    user: renderTrainedRequest({ ...req, transcript: trimTranscriptForEngine(req.transcript) }),
   };
 }

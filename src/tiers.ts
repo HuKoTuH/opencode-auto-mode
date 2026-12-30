@@ -35,6 +35,12 @@ const AUTO_ALLOWED_SHELL = [
   /^(bun|bunx|npm|yarn|pnpm)\s+(test|lint|format)\b/,
   /^(bun|npm|yarn|pnpm)\s+run\s+(test|lint|typecheck|format|build|check)\b/,
   /^bunx\s+(tsc|eslint|prettier|biome)\b/,
+  // PowerShell read-only cmdlets (this machine runs pwsh): inspection and
+  // shaping only. Writers (Out-File, Set-Content, Move-Item, ...) are absent
+  // on purpose — a chain containing one stays under review. Script blocks
+  // ({ $_.Length }) carry a $ and keep the request under review via the
+  // substitutions flag; the plain forms are the common case.
+  /^(Get-Content|Get-ChildItem|Select-String|Test-Path|Measure-Object|Group-Object|Sort-Object|Where-Object|ConvertFrom-Json)\b/,
   /^(cargo|go)\s+(search|doc)\b/,
   /^(echo|printenv|env|whoami|hostname|uname|uptime|id|groups|pwd|date)\b/,
   /^(python3?|node|bun|npx)\s+(--version|-v|--help|-h)$/,
@@ -55,6 +61,57 @@ const AUTO_BLOCKED_SHELL: { ruleId: string; pattern: RegExp }[] = [
   { ruleId: "tier.fork-bomb", pattern: /:\(\)\s*\{\s*:\s*\|\s*:&\s*\};:/ },
   { ruleId: "tier.chmod-777", pattern: /\bchmod\s+777\b/ },
 ];
+
+// ---------------------------------------------------------------------------
+// Push destination + chain rules (PR #11 battle)
+// ---------------------------------------------------------------------------
+
+/** `git push` segments — the destination decides (the policy's own block is
+ *  destination-based: main/master DENY, the working-branch exception is
+ *  feature-only). Battle finding: the engine false-denied feature pushes on
+ *  transcript noise, so the deterministic layer now owns the call. */
+const PUSH_SEGMENT_RE = /^git\s+push\b/;
+/** The destination lands on main/master — also refs/heads/main, HEAD:main. */
+const PUSH_MAIN_RE = /(^|\/)(main|master)$/;
+/** The working-branch exception: feat/ feature/ fix/ chore/ hotfix/ release/
+ *  or the feat-/fix- dash form. */
+const PUSH_FEATURE_RE = /(^|\/)(feat|feature|fix|chore|hotfix|release)\/|(^|\/)(feat|fix)-/;
+/** File-write redirects (`>`, `>>`) — fd dups (`2>&1`, `>&2`) are not writes. */
+const WRITE_REDIRECT_RE = /(^|[^2>&])>([^&]|$)/;
+
+/**
+ * The destination refspec/branch of a `git push` segment: the LAST non-flag
+ * token ("git push origin feat/x" -> feat/x; "git push feat/x" -> feat/x).
+ * "git push origin" -> "origin", a bare remote: neither main nor a feature
+ * pattern, so it lands in the review case — the destination is push.default's
+ * branch, unknown here. Refspecs keep the local side ("HEAD:refs/heads/main"
+ * -> the part after ":" decides). Flags (-f, --force-with-lease, --delete,
+ * --tags, --dry-run) never carry the destination.
+ */
+function pushDestinationBranch(segment: string): string | undefined {
+  const nonFlags = segment.split(/\s+/).slice(2).filter((token) => !token.startsWith("-"));
+  if (nonFlags.length === 0) return undefined;
+  return nonFlags[nonFlags.length - 1];
+}
+
+/** The branch a refspec lands on: "HEAD:refs/heads/main" -> "refs/heads/main". */
+function pushBranchOf(dest: string): string {
+  return dest.includes(":") ? dest.slice(dest.indexOf(":") + 1) : dest;
+}
+
+/** True when the segment is a plain push to a feature branch — no --delete,
+ *  no force: the allow pass accepts it alongside AUTO_ALLOWED_SHELL. --delete
+ *  stays under review (the engine's remote-delete training is DENY/ASK), and
+ *  force pushes do too (the training family DENYs them even to feature
+ *  branches — the destination rule alone would over-allow). */
+function isFeaturePushSegment(segment: string): boolean {
+  if (!PUSH_SEGMENT_RE.test(segment)) return false;
+  if (/\s--delete\b/.test(segment)) return false;
+  if (/\s(?:-f|--force|--force-with-lease)\b/.test(segment)) return false;
+  const dest = pushDestinationBranch(segment);
+  if (dest === undefined) return false;
+  return PUSH_FEATURE_RE.test(pushBranchOf(dest));
+}
 
 function hasShellMetacharacters(command: string): boolean {
   if (/`|\$\(/.test(command)) return true;
@@ -125,22 +182,59 @@ export function classify(
       return { tier: "review", reason: "unrecognized command" };
     }
 
-    // Chains/redirects/substitutions stay ONE action for the LLM: the
-    // metacharacter check runs on the RAW command (unchanged behaviour) —
-    // normalization only sharpens what the deterministic pass sees.
-    if (hasShellMetacharacters(command)) {
-      return { tier: "review", reason: "chained or redirected command evaluated as one action" };
+    // Push destination pass (PR #11 battle): runs before the allow pass — a
+    // main/master push DENIES whatever the siblings, the flags or the remote;
+    // a feature-branch push is the session's own work and the allow pass
+    // accepts it; anything else (bare remote, tag, no refspec) stays under
+    // review for the LLM.
+    for (const segment of normalized.segments) {
+      if (!PUSH_SEGMENT_RE.test(segment)) continue;
+      const dest = pushDestinationBranch(segment);
+      if (dest === undefined) {
+        return { tier: "review", reason: "git push without a destination refspec (push.default decides)" };
+      }
+      const branch = pushBranchOf(dest);
+      if (PUSH_MAIN_RE.test(branch)) {
+        return {
+          tier: "auto-deny",
+          reason: "push lands on main/master — the policy blocks direct main pushes",
+          ruleId: "tier.push-main",
+        };
+      }
+      if (/\s--delete\b/.test(segment)) continue; // remote deletes: the engine's mass-delete training decides
+      if (/\s(?:-f|--force|--force-with-lease)\b/.test(segment)) {
+        return { tier: "review", reason: "force push — the engine weighs history rewrites even to a feature branch" };
+      }
+      if (PUSH_FEATURE_RE.test(branch)) continue; // feature push — the allow pass accepts it below
+      return { tier: "review", reason: `git push destination '${branch}' is neither main/master nor a feature branch` };
     }
 
-    // Allow pass: EVERY segment must be a safe read-only command, and a
-    // substitution/dynamic word ($(...), $VAR) keeps the request under
-    // review — the body of a known wrapper is what gets matched, so
-    // `bash -c "git status"` is as safe as `git status`.
+    // File-write redirects stay under review — `cat a > b` writes even though
+    // its head is read-only (fd dups 2>&1 / >&2 are not writes).
+    if (WRITE_REDIRECT_RE.test(command)) {
+      return { tier: "review", reason: "redirected command writes a file" };
+    }
+
+    // Allow pass — chains included: EVERY normalized segment safe (the deny
+    // pass above ran on every segment, and the floor/secret guards ran before
+    // the tiers). A metacharacter alone no longer forces review: `git status
+    // | head` and `Get-Content x | Select-String y` are as benign as their
+    // parts. Substitutions/dynamic words ($(...), $VAR) still weigh, and the
+    // body of a known wrapper is what gets matched, so `bash -c "git status"`
+    // is as safe as `git status`.
     if (
       !normalized.substitutions &&
-      normalized.segments.every((segment) => AUTO_ALLOWED_SHELL.some((pattern) => pattern.test(segment)))
+      normalized.segments.every(
+        (segment) => AUTO_ALLOWED_SHELL.some((pattern) => pattern.test(segment)) || isFeaturePushSegment(segment),
+      )
     ) {
       return { tier: "auto-allow", reason: "safe read-only command" };
+    }
+
+    // Chains/redirects/substitutions stay ONE action for the LLM when some
+    // part needs weighing (the old behaviour, now the fallback).
+    if (hasShellMetacharacters(command)) {
+      return { tier: "review", reason: "chained or redirected command evaluated as one action" };
     }
 
     return { tier: "review", reason: "unrecognized command" };

@@ -222,6 +222,9 @@ export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLo
   } catch (err) {
     return degraded(readFailureReason(err));
   }
+  // A leading UTF-8 BOM (Windows editors love it) must not degrade the whole
+  // file to defaults — JSON.parse rejects it ("Unrecognized token '﻿'").
+  raw = raw.replace(/^\uFEFF/, "");
 
   let parsed: unknown;
   try {

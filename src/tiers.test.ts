@@ -88,9 +88,15 @@ describe("structural normalization in tiers (hybrid plan Step 3)", () => {
     assert.equal(classify("shell", ["echo `date`"]).tier, "review");
   });
 
-  it("chains keep their one-action review treatment (metacharacters on the raw command)", () => {
-    assert.equal(classify("shell", ["git status && echo hi"]).tier, "review");
-    assert.equal(classify("shell", ["cat .env | grep key"]).tier, "review");
+  it("chains of safe segments auto-allow; a dangerous part keeps the one-action review", () => {
+    // PR #11 battle: a metacharacter alone no longer forces review — every
+    // segment safe (deny pass + floor/guards already ran on each) allows.
+    assert.equal(classify("shell", ["git status && echo hi"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["cat .env | grep key"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["git status | head -5"]).tier, "auto-allow");
+    const chained = classify("shell", ["git status && rm -rf /tmp/scratch"]);
+    assert.equal(chained.tier, "review");
+    assert.match(chained.reason, /one action/);
   });
 });
 
@@ -162,5 +168,50 @@ describe("rtk proxy + dev scripts (reviewer false-denial fix)", () => {
     assert.equal(classify("shell", ["bun run deploy"]).tier, "review");
     assert.equal(classify("shell", ["bunx some-new-tool"]).tier, "review");
     assert.equal(classify("shell", ["npm run something-else"]).tier, "review");
+  });
+});
+
+describe("push destination + PowerShell read-only + redirect rules (PR #11 battle)", () => {
+  it("git push is decided by its destination (the policy's own block)", () => {
+    // main/master → deny, whatever the remote or the flags
+    assert.equal(classify("shell", ["git push origin main"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["git push origin main"]).ruleId, "tier.push-main");
+    assert.equal(classify("shell", ["git push master"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["git push -f origin HEAD:refs/heads/master"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["git push origin main --dry-run"]).tier, "auto-deny");
+    // feature branches → allow (the working-branch exception)
+    assert.equal(classify("shell", ["git push origin feat/gui-desktop-menu"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["git push -u origin fix/reviewer-normal-commands"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["git push origin feat-x"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["git push origin HEAD:release/0.6"]).tier, "auto-allow");
+    // unknown destination, bare remote, tags, deletes, force → review
+    assert.equal(classify("shell", ["git push"]).tier, "review");
+    assert.equal(classify("shell", ["git push origin"]).tier, "review");
+    assert.equal(classify("shell", ["git push origin v0.6.0"]).tier, "review");
+    assert.equal(classify("shell", ["git push origin --delete feat/x"]).tier, "review");
+    assert.equal(classify("shell", ["git push --force origin feat/x"]).tier, "review");
+    // chains: the push destination decides for the whole chain
+    assert.equal(classify("shell", ["git push origin main && git status"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["git push origin feat/x && git status"]).tier, "auto-allow");
+  });
+
+  it("auto-allows PowerShell read-only cmdlets, chains included; writers stay review", () => {
+    for (const command of [
+      "Get-Content decisions.jsonl | Select-String reviewing",
+      "Select-String build_dataset.ts",
+      "Test-Path src/tiers.ts",
+      "Get-Content decisions.jsonl | Measure-Object -Line",
+      "Get-ChildItem src",
+      "Get-Content decisions.jsonl | Group-Object decision | Sort-Object Count",
+    ]) {
+      assert.equal(classify("shell", [command]).tier, "auto-allow", command);
+    }
+    assert.equal(classify("shell", ["Get-Content decisions.jsonl | Out-File out.txt"]).tier, "review");
+  });
+
+  it("file-write redirects stay under review; fd dups are not writes", () => {
+    assert.equal(classify("shell", ["cat a.txt > out.txt"]).tier, "review");
+    assert.equal(classify("shell", ["echo x 2>&1"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["echo x >&2"]).tier, "auto-allow");
   });
 });

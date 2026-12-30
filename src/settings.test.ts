@@ -57,6 +57,15 @@ describe("loadSettings degraded state (hybrid plan Step 1)", () => {
     return { result, warnings };
   }
 
+  it("a leading UTF-8 BOM does not degrade the file (Windows editors add it)", () => {
+    const { file, dir } = tempFile("\uFEFF" + JSON.stringify({ reviewTimeoutMs: 60_000 }));
+    const { result, warnings } = load(file);
+    assert.equal(result.posture, "ready");
+    assert.equal(result.settings.reviewTimeoutMs, 60_000);
+    assert.deepEqual(warnings, []);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("missing file -> DEFAULT_SETTINGS, one warning naming the file, never throws", () => {
     const { file, dir } = tempFile(null);
     try {
