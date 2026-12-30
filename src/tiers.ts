@@ -29,6 +29,12 @@ const AUTO_ALLOWED_SHELL = [
   /^git\s+(status|log|diff|show|branch|tag|stash\s+list|remote)\b/,
   /^git\s+log\b/,
   /^(npm|yarn|pnpm)\s+(list|info|view|outdated|audit|why)\b/,
+  // Dev scripts: the repo's own test/lint/format/typecheck/build runners are
+  // the policy's "running the repo's own scripts" ALLOW carve-out. Known
+  // script names only — `bun run <arbitrary>` stays under review.
+  /^(bun|bunx|npm|yarn|pnpm)\s+(test|lint|format)\b/,
+  /^(bun|npm|yarn|pnpm)\s+run\s+(test|lint|typecheck|format|build|check)\b/,
+  /^bunx\s+(tsc|eslint|prettier|biome)\b/,
   /^(cargo|go)\s+(search|doc)\b/,
   /^(echo|printenv|env|whoami|hostname|uname|uptime|id|groups|pwd|date)\b/,
   /^(python3?|node|bun|npx)\s+(--version|-v|--help|-h)$/,

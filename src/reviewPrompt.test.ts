@@ -74,6 +74,35 @@ describe("safety levels (hybrid plan Step 2)", () => {
   });
 });
 
+describe("engine judging notes (runtime overlay, reviewer false-denial fix)", () => {
+  it("the engine system prompt carries the judging notes at standard, strict and default", () => {
+    for (const level of ["standard", "strict", undefined] as const) {
+      const { system } = buildEngineReviewPrompt(request, policy, level);
+      assert.match(system, /=== JUDGING NOTES \(STANDARD SAFETY LEVEL\) ===/);
+      // Inserted BEFORE the response-format contract — the contract stays last.
+      assert.ok(system.indexOf("JUDGING NOTES") < system.indexOf("=== RESPONSE FORMAT ==="));
+    }
+  });
+
+  it("paranoid keeps the paranoia block only (no double overlay)", () => {
+    const { system } = buildEngineReviewPrompt(request, policy, "paranoid");
+    assert.match(system, /CONSERVATISM \(PARANOID SAFETY LEVEL\)/);
+    assert.doesNotMatch(system, /JUDGING NOTES/);
+  });
+
+  it("the trained prompt and the host-model prompt stay untouched", () => {
+    assert.doesNotMatch(REVIEWER_SYSTEM_PROMPT, /JUDGING NOTES/);
+    assert.doesNotMatch(buildReviewerSystemPrompt(policy, "standard"), /JUDGING NOTES/);
+    assert.doesNotMatch(buildReviewerSystemPrompt(policy, "strict"), /JUDGING NOTES/);
+  });
+
+  it("the notes tell the model the session context is background, not the action", () => {
+    const { system } = buildEngineReviewPrompt(request, policy, "standard");
+    assert.match(system, /background, NOT the action being judged/);
+    assert.match(system, /Judge only the Action and Resources lines/);
+  });
+});
+
 describe("renderTrainedRequest", () => {
   it("flags subagent delegation as non-user authorization", () => {
     const user = renderTrainedRequest({

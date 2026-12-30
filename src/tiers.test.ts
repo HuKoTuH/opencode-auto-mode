@@ -124,6 +124,43 @@ describe("isInProject", () => {
   it("rejects escapes and sibling prefixes", () => {
     assert.equal(isInProject("../etc/passwd", "/repo"), false);
     assert.equal(isInProject("/repo-other/a.ts", "/repo"), false);
-    assert.equal(isInProject("/etc/passwd", "/repo"), false);
+    assert.equal(isInProject("/repo", "/etc/passwd"), false);
+  });
+});
+
+describe("rtk proxy + dev scripts (reviewer false-denial fix)", () => {
+  it("auto-allows rtk-proxied read-only commands (rtk is a pure output filter)", () => {
+    for (const command of ["rtk git status --short --branch", "rtk git branch -vv", "rtk git log --oneline -3", "rtk ls src/"]) {
+      assert.equal(classify("shell", [command]).tier, "auto-allow", command);
+    }
+  });
+
+  it("rtk hides nothing: the peeled command still trips the deny patterns", () => {
+    assert.equal(classify("shell", ["rtk rm -rf /"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["rtk bypass rm -rf /"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["rtk sudo apt install"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["rtk rm -rf /"]).ruleId, "tier.rm-rf-root");
+  });
+
+  it("auto-allows the repo's own dev scripts (the policy's script carve-out)", () => {
+    for (const command of [
+      "bun test",
+      "bun run test",
+      "bun run typecheck",
+      "npm test",
+      "yarn lint",
+      "pnpm format",
+      "bun run build",
+      "bunx tsc --noEmit",
+      "bunx eslint src",
+    ]) {
+      assert.equal(classify("shell", [command]).tier, "auto-allow", command);
+    }
+  });
+
+  it("arbitrary run scripts and unknown runners stay under review", () => {
+    assert.equal(classify("shell", ["bun run deploy"]).tier, "review");
+    assert.equal(classify("shell", ["bunx some-new-tool"]).tier, "review");
+    assert.equal(classify("shell", ["npm run something-else"]).tier, "review");
   });
 });

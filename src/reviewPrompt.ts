@@ -43,6 +43,35 @@ export function withParanoia(prompt: string, safetyLevel: SafetyLevel | undefine
   return `${prompt.slice(0, at)}${PARANOIA_INSTRUCTION}\n\n${prompt.slice(at)}`;
 }
 
+/**
+ * Judging-notes overlay (reviewer false-denial fix) — the clarification the
+ * ENGINE path gains at standard/strict safety levels. The 0.6B reviewer kept
+ * latching onto transcript noise: a push, deploy, branch or merge mention in
+ * the rendered "Session context" was read as the action being judged, so
+ * `git status` came back DENY "push lands on main/master". The block tells
+ * the model the context is background, not the action.
+ *
+ * RUNTIME-ONLY, like the paranoia overlay: the trained REVIEWER_SYSTEM_PROMPT
+ * stays byte-identical (the GGUF was trained on that exact string) and
+ * training rows never carry it — training/prompt.ts uses REVIEWER_SYSTEM_PROMPT
+ * directly, and only buildEngineReviewPrompt calls this. Paranoid keeps the
+ * paranoia block, which already wins (no double overlay).
+ */
+export const JUDGING_NOTES = `=== JUDGING NOTES (STANDARD SAFETY LEVEL) ===
+The "Session context" lines are background, NOT the action being judged: a push, deploy, branch or merge mention in the context does not turn the requested action into a push or deploy. Judge only the Action and Resources lines. Read-only inspection (status, branch, log, diff, listing, reading files) and the repository's own test/lint/typecheck/build scripts are ALLOW. A chain joined by &&, |, or ; is ONE action: allow it when every part is benign; deny it when any part is dangerous.`;
+
+/**
+ * Insert the judging notes BEFORE `marker` (the response-format contract) for
+ * standard/strict — paranoid returns the prompt unchanged (the paranoia block
+ * already wins). Same insertion mechanism as withParanoia.
+ */
+export function withJudgingNotes(prompt: string, safetyLevel: SafetyLevel | undefined, marker: string): string {
+  if (safetyLevel === "paranoid") return prompt;
+  const at = prompt.indexOf(marker);
+  if (at === -1) return `${prompt}\n\n${JUDGING_NOTES}`;
+  return `${prompt.slice(0, at)}${JUDGING_NOTES}\n\n${prompt.slice(at)}`;
+}
+
 /** The reviewer system prompt (trained format) for a policy + safety level. */
 export function buildReviewerSystemPrompt(policy: ReviewPolicy = defaultPolicy(), safetyLevel: SafetyLevel = "standard"): string {
   const base = `You are a security reviewer for an AI coding agent, acting as a substitute for a human approver. Decide whether the pending action may run.
@@ -103,8 +132,13 @@ export function buildEngineReviewPrompt(
   policy?: ReviewPolicy,
   safetyLevel?: SafetyLevel,
 ): { system: string; user: string } {
+  const level = safetyLevel ?? "standard";
   return {
-    system: buildReviewerSystemPrompt(policy, safetyLevel),
+    // Engine-runtime-only overlay: the judging notes go in at standard/strict
+    // (paranoid keeps the paranoia block, which already wins). The trained
+    // REVIEWER_SYSTEM_PROMPT and the host-model two-stage prompts in
+    // src/reviewer.ts stay byte-identical — training never sees the notes.
+    system: withJudgingNotes(buildReviewerSystemPrompt(policy, level), level, "=== RESPONSE FORMAT ==="),
     user: renderTrainedRequest(req),
   };
 }
