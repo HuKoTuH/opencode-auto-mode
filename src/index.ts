@@ -10,7 +10,16 @@ import { recordDecision } from "./state.js";
 import { appendDecision, type Verdict } from "./decisions.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
-import { BUILTIN_MODEL, loadSettingsDetailed, variantForMode, type SafetyLevel } from "./settings.js";
+import {
+  BUILTIN_MODEL,
+  loadSettings,
+  loadSettingsDetailed,
+  saveSettings,
+  variantForMode,
+  type AutoModeSettings,
+  type SafetyLevel,
+} from "./settings.js";
+import { AutoMode } from "./rpc.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import { getEngine, stopEngine, type EngineHandle } from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
@@ -116,9 +125,43 @@ export default Plugin.define({
       }
     });
 
+    // Per-session mode override (the GUI composer pill). An explicit
+    // setSessionMode wins over auto-detection until the user toggles again
+    // or the server restarts; a session without an override uses transcript
+    // detection exactly as before — the text-declaration patterns in
+    // transcript.ts keep working only while no override is set.
+    const sessionModes = new Map<string, "auto" | "read-only">();
+
+    // GUI bridge (gui/, the desktop window half): the settings page reads and
+    // writes the settings file, the mode pill flips the override above, both
+    // through Server.RpcAsync (the gui manifest declares `server-rpc`). The
+    // tests never call setup(), so this registration is inert there.
+    const rpcRegistration = await ctx.rpc.register(AutoMode, {
+      getSettings: async () => ({ settings: loadSettings() }),
+      saveSettings: async (input) => {
+        saveSettings((input as { settings: AutoModeSettings }).settings);
+        return {};
+      },
+      getSessionMode: async (input) => {
+        const { sessionId } = input as { sessionId: string };
+        const override = sessionModes.get(sessionId);
+        if (override !== undefined) return { mode: override };
+        // No override: the same detection the evaluate hook runs — a missing
+        // transcript list means "auto".
+        const messages = await messagesFor(ctx, sessionId, log);
+        return { mode: messages && detectReadOnlyMode(messages) ? "read-only" : "auto" };
+      },
+      setSessionMode: async (input) => {
+        const { sessionId, mode } = input as { sessionId: string; mode: string };
+        sessionModes.set(sessionId, mode === "read-only" ? "read-only" : "auto");
+        return {};
+      },
+    });
+
     return () => {
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
+      void rpcRegistration.dispose();
       void stopEngine();
       log.log("=== plugin unloaded ===");
     };

@@ -4,6 +4,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
+import { AutoMode } from "./rpc.js";
 import { loadSettings, saveSettings, ENGINE_PRESETS, type AutoModeSettings, type VariantMode, type ReviewScope, type EngineBackend, type SafetyLevel } from "./settings.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -327,8 +328,41 @@ export default Plugin.define({
     const allowKey = str(keybinds.allow, "ctrl+alt+a");
     const denyKey = str(keybinds.deny, "ctrl+alt+d");
 
-    // Settings menu — the only command that opens it. Available in the
-    // command palette in both the terminal and the desktop app.
+    // Palette commands: the settings menu and the session-mode toggle. The
+    // mode indicator (prompt.footer.status slot) and the toggle both go
+    // through the server part's RPC: the per-session override the GUI pill
+    // sets, or transcript detection when no override exists.
+    const [modeInfo, setModeInfo] = createSignal<{ sessionID: string; mode: "auto" | "read-only" } | undefined>();
+
+    const currentSessionID = (): string | undefined => {
+      try {
+        const route = ctx.ui.router.current();
+        return route.type === "session" ? route.sessionID : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const pollMode = async () => {
+      const sessionID = currentSessionID();
+      if (!sessionID) {
+        setModeInfo(undefined);
+        return;
+      }
+      try {
+        const res = (await ctx.client.rpc(AutoMode).getSessionMode({ sessionId: sessionID })) as
+          | { mode?: string }
+          | undefined;
+        const mode = res?.mode === "read-only" ? "read-only" : "auto";
+        // Keep the previous object when nothing changed — the poll ticks
+        // every second and a new reference would re-render the footer.
+        setModeInfo((prev) => (prev && prev.sessionID === sessionID && prev.mode === mode ? prev : { sessionID, mode }));
+      } catch {
+        // server offline / RPC unavailable — keep the last known label
+      }
+    };
+    void pollMode();
+
     ctx.keymap.layer(() => ({
       mode: "base",
       commands: [
@@ -339,6 +373,36 @@ export default Plugin.define({
           palette: true,
           run: () => {
             void openSettingsMenu(ctx);
+          },
+        },
+        {
+          id: "auto-mode.toggleMode",
+          title: "Auto-mode: toggle mode",
+          description: "Flip the current session between auto and read-only",
+          group: "Auto-mode",
+          palette: true,
+          run: async () => {
+            const sessionID = currentSessionID();
+            if (!sessionID) {
+              ctx.ui.toast.show({
+                variant: "warning",
+                title: "Auto-mode",
+                message: "Open a session to toggle its mode",
+                duration: 4000,
+              });
+              return;
+            }
+            const client = ctx.client.rpc(AutoMode);
+            const current = (await client.getSessionMode({ sessionId: sessionID })) as { mode?: string } | undefined;
+            const mode = current?.mode === "read-only" ? "auto" : "read-only";
+            await client.setSessionMode({ sessionId: sessionID, mode });
+            setModeInfo({ sessionID, mode });
+            ctx.ui.toast.show({
+              variant: "success",
+              title: "Auto-mode",
+              message: `Session mode: ${mode}`,
+              duration: 4000,
+            });
           },
         },
       ],
@@ -426,6 +490,9 @@ export default Plugin.define({
     // - entries that outlived every record and the review window are pruned
     const poll = setInterval(() => {
       snapshotView();
+      // Piggyback the mode indicator on the existing 1s tick — the RPC is a
+      // cheap local call, same granularity as the badge.
+      void pollMode();
       const decisions = readDecisions();
       const now = Date.now();
       let next = pending();
@@ -552,11 +619,29 @@ export default Plugin.define({
       ),
     });
 
+    // Mode indicator in the prompt footer status slot — only for the session
+    // the slot belongs to. Warning color when read-only, muted otherwise.
+    const disposeModeSlot = ctx.ui.slot({
+      append: "prompt.footer.status",
+      render: (input) => {
+        const info = modeInfo();
+        const show = info !== undefined && input.sessionID !== undefined && info.sessionID === input.sessionID;
+        return (
+          <Show when={show}>
+            <text fg={info?.mode === "read-only" ? ctx.theme.text.feedback.warning.base : ctx.theme.text.muted}>
+              {` auto-mode: ${info?.mode ?? ""} `}
+            </text>
+          </Show>
+        );
+      },
+    });
+
     return () => {
       for (const unsub of unsubs) unsub();
       abort.abort();
       clearInterval(poll);
       disposeBadge();
+      disposeModeSlot();
     };
   },
 });
