@@ -318,7 +318,10 @@ export default plugin.defineWindow((ctx) => {
     modeCache.set(sessionId, mode);
     modeFetchedAt.set(sessionId, Date.now());
     modesChanged.Fire();
-    const prev = modeSets.get(sessionId) ?? Promise.resolve();
+    // Swallow a stored rejection: if a previous run's own catch threw (a host
+    // Toast/resync failure), a rejected promise here would make every later
+    // .then() skip its callback and kill the chain for this session for good.
+    const prev = (modeSets.get(sessionId) ?? Promise.resolve()).catch(() => {});
     const run: Promise<void> = prev.then(async () => {
       try {
         const res = await Server.RpcAsync("opencode-auto-mode", "setSessionMode", { sessionId, mode });
