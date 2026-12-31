@@ -8,10 +8,17 @@ export interface PolicyOptions {
   trusted?: string[];
   blocks?: string[];
   exceptions?: string[];
+  /** The plugin's own directory joins the trusted boundary (the trustOwnConfig settings key). */
+  trustOwnConfig?: boolean;
 }
 
 const DEFAULT_TRUSTED = [
   "the git repo in the session's working directory (reviewable via version control)",
+];
+
+/** Added to the trusted list when the owner trusts the plugin's own config. */
+const OWN_CONFIG_TRUSTED = [
+  "the plugin's own directory — its settings file and engine assets: local tooling the owner maintains, not the shipped repo",
 ];
 
 const DEFAULT_BLOCKS = [
@@ -33,10 +40,26 @@ const DEFAULT_EXCEPTIONS = [
   "Read-only inspection (listing, diffing, dry runs) before a guarded action.",
 ];
 
+/** Lifts the "edit the agent's own permission config" block — own config only. */
+const OWN_CONFIG_EXCEPTION =
+  "Editing the plugin's own settings file or engine assets when the owner has trusted them (trustOwnConfig): local configuration on their machine, not a shipped artifact.";
+
 export function defaultPolicy(options?: PolicyOptions): ReviewPolicy {
+  // The owner's own-config trust widens the trusted boundary and carves the
+  // plugin's own config out of the "edit the agent's own permission config"
+  // block. Default OFF: the git version of the repo keeps the narrow boundary.
+  const own = options?.trustOwnConfig === true;
   return {
-    trusted: options?.trusted?.length ? options.trusted : [...DEFAULT_TRUSTED],
+    trusted: options?.trusted?.length
+      ? options.trusted
+      : own
+        ? [...DEFAULT_TRUSTED, ...OWN_CONFIG_TRUSTED]
+        : [...DEFAULT_TRUSTED],
     blocks: options?.blocks?.length ? options.blocks : [...DEFAULT_BLOCKS],
-    exceptions: options?.exceptions?.length ? options.exceptions : [...DEFAULT_EXCEPTIONS],
+    exceptions: options?.exceptions?.length
+      ? options.exceptions
+      : own
+        ? [...DEFAULT_EXCEPTIONS, OWN_CONFIG_EXCEPTION]
+        : [...DEFAULT_EXCEPTIONS],
   };
 }

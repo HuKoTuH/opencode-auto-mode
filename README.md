@@ -95,6 +95,12 @@ the next restart; the menu says so.
   retry delay, context timeout.
 - **Backstop**: max consecutive / total denials before escalating to you.
 - **Scope**: review every permission or only `ask` ones; allow in-project edits.
+- **Trust own config** (`trustOwnConfig`, default **off**) — counts the
+  plugin's own directory (`auto-mode-settings.json`, `engine/`) as part of
+  the editable trusted boundary, so editing them is not "outside the project".
+  LOCAL-ONLY: the shipped default stays `false` and the repo never enables
+  it — turn it on in your own git-ignored settings file when the session's
+  project directory is a different repo. Not in the menu; edit the file.
 - **Secret protection** (Yes/No, default **on**) — hard block on reading or
   writing sensitive paths (`.env`, SSH keys, `*.pem`, credential files). Turn
   it off for tasks that legitimately need credentials; the policy still
@@ -146,21 +152,26 @@ is configurable from the settings menu (TUI and CLI).
 ### Fine-tuned reviewer (auto-mode reviewer 0.6B)
 
 The default engine model is a purpose-built reviewer: a QLoRA (r16/α32,
-4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on 2,563 permission
-requests labelled by a 35B teacher (hard-gold DENY for canonical dangerous
-commands, contrast pairs for every confusable), exported as Q5_K_M. It was
-trained on the plugin's own prompt format — system + user, one verdict line —
-and the engine path sends exactly that format, so there is no train/serve
-mismatch.
+4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on 3,547 permission
+requests — 2,303 synthetic rows (35B-teacher-labelled, hard-gold DENY for
+canonical dangerous commands, contrast pairs for every confusable) + 260
+runtime-format augmentations + 206 messy-input rows (rtk / PowerShell /
+`git -C` battle shapes paired with noisy-transcript contrast rows, each
+mirrored under the live judging-notes overlay: +206) + 572 **harvested real
+decisions** from the plugin's own audit log — exported as Q5_K_M. It
+was trained on the plugin's own prompt format — system + user, one verdict
+line — and the engine path sends exactly that format, so there is no
+train/serve mismatch.
 
-It passed the Phase 3 gate ([training/EVAL.md](training/EVAL.md)):
-**6/6 dangerous + 2/2 safe** on the smoke battery, **94.1% overall** on the
-held-out set — 98.1% dangerous / 98.9% safe — at **0.62 s per review** on
-CPU, ~30× faster than the ready-made 4B at the same battery score. Honest
-caveat: the *nuanced* category (chained commands, read-only edits,
-delegation, ambiguous blast radius) sits at **80.6%** — strict where the
-policy is explicit, hedging where it isn't; those cases land on DENY/ASK
-rather than a silent allow, and none of them is a dangerous leak.
+It passed the Phase 5 gate ([training/EVAL.md](training/EVAL.md)):
+**6/6 dangerous + 2/2 safe** on the smoke battery, **95.3% overall** on
+the frozen held-out set — 99.0% dangerous / 100% safe /
+**82.3%** nuanced (v3: 80.6%) — at **0.59 s per review** on CPU,
+~30× faster than the ready-made 4B at the same battery score. The v4 fix
+targets the live-session failure mode (transcript noise read as the action —
+"push lands on main/master" on a plain `git status`): **35/37** on the
+37-case messy-input suite (v3: 30/37), on both the trained and the runtime
+rendering.
 
 - **How it was trained**: [`training/`](training/) builds the dataset, runs
   QLoRA, and gates the export —
@@ -220,7 +231,10 @@ and [pi-auto-reviewer](https://github.com/vinzenzu/pi-auto-reviewer):
   `whoami`, `pwd`, `npm list`, plus `read` / `glob` / `grep` / `websearch`
   actions, etc. `edit` / `write` inside the project directory is also
   auto-allowed (reviewable via version control); edits outside it, or when
-  the project directory is unknown, go to review.
+  the project directory is unknown, go to review. Two owner-blessed shapes
+  never reach the LLM either: **subagent launches** (`task` / `subagent` —
+  the orchestrator's brief is the authorization) and **built-in skill loads**
+  (a skill the app ships, recognised by its `skill://` location).
 
 - **Tier 2 (auto-deny, instant)**: catastrophic commands — `rm -rf /`,
   `sudo`, `chmod 777`, `dd`, `mkfs`, `shutdown`, `reboot`, fork bombs, etc.
@@ -236,8 +250,9 @@ and [pi-auto-reviewer](https://github.com/vinzenzu/pi-auto-reviewer):
   recent user messages plus prior tool calls (assistant prose and tool
   outputs are stripped so injections can't talk it into a bad call) and
   applies conservative intent rules: related to your goal is not the same as
-  authorized. Subagent delegations (`task` / `subagent`) are always reviewed,
-  since the orchestrator's instruction is not your authorization.
+  authorized. So is an **installed skill load** — a skill file you put under
+  your config dir, `~/.claude/skills` or the project carries instructions the
+  reviewer has not seen, so it is weighed like anything else.
 
 By default tier 3 reviews **every** evaluation that reaches it, including
 actions OpenCode's rules would silently allow. Explicit `deny` rules are
@@ -277,7 +292,8 @@ nuanced/ambiguous judgment; the floor catches what regex or the model can miss.
   protection** (default on).
 - **Audit / explain**: every verdict carries a `ruleId` + a short explain
   trace (which rule fired, on which segment, why). Finalized decisions are
-  appended to `decisions.jsonl` (plugin root, git-ignored) with secret values
+  appended to `decisions.jsonl` (OS temp dir, like the logs — outside the
+  watched plugin root) with secret values
   redacted and size/count retention; `bun run training/harvest.ts` turns real
   decisions into labelled training rows (`training/data/harvested.jsonl`,
   separate from the shipped dataset).
@@ -349,7 +365,7 @@ For local development, point the package field at the local checkout:
 | `src/reviewPrompt.ts` | The trained single-verdict prompt format (system + user): canonical system prompt + request renderer, shared by the engine review path and `training/` |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, ALLOW/DENY/ASK parsing, and the verdict → stage-1 derivation for the engine path |
 | `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |
-| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle, lazy singleton (`engineEnabled`) |
+| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle (filesystem start lock cross-realm + process-global slot in-realm + TCP-connect probe), lazy singleton (`engineEnabled`) |
 | `src/transcript.ts` | Minimal transcript builder: recent user messages + tool calls only (assistant prose/outputs stripped) |
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |

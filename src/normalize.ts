@@ -50,6 +50,11 @@ const MAX_SEGMENTS = 256;
 const WRAPPER_RE = /^(bash|sh|zsh|python3?|node|cmd|powershell|pwsh)\s+(-c|-e|\/c|\/k|-command)\s+/i;
 /** Leading `VAR=value` assignments — transparent only when a wrapper follows. */
 const ENV_ASSIGN_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/;
+/** The `rtk` output-proxy prefix (RTK.md): rtk filters a program's stdout,
+ *  it never changes the command's semantics. `rtk bypass <cmd>` runs the
+ *  command unfiltered — same semantics, same peel. Transparent, but NOT a
+ *  wrapper: nothing is unwrapped, so `wrappers` never records it. */
+const RTK_PREFIX_RE = /^rtk\s+(?:bypass\s+)?/;
 
 /** Internal sentinel: the input is pathological, fail open. Caught in normalizeCommand. */
 class Pathological extends Error {}
@@ -113,6 +118,18 @@ function collect(text: string, depth: number, state: NormalizeState): void {
   // Depth cap: stop unwrapping/splitting — the text stays one whole segment.
   if (depth > MAX_DEPTH) {
     pushSegment(state, trimmed);
+    return;
+  }
+
+  // 0. RTK prefix: peel `rtk ` / `rtk bypass ` transparently — rtk is a pure
+  //    output-filter proxy (RTK.md), the command's semantics are unchanged,
+  //    so the tiers (and the guards' boundary-insensitive patterns) match
+  //    the REAL command underneath: `rtk rm -rf /` still trips, because the
+  //    peeled segment is what gets matched. Same depth — the prefix is not a
+  //    nesting level — and NOT recorded in `wrappers` (nothing was unwrapped).
+  const rtk = RTK_PREFIX_RE.exec(trimmed);
+  if (rtk && trimmed.slice(rtk[0].length).trim()) {
+    collect(trimmed.slice(rtk[0].length), depth, state);
     return;
   }
 

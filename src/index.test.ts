@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, withTimeout, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { getEngine, stopEngine, resetEngineSingleton, type EngineDeps, type EngineHandle } from "./engine.js";
+import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
 import { FAIL_OPEN_FACT, type ExplainTrace } from "./audit.js";
 import { classify } from "./tiers.js";
@@ -754,6 +756,68 @@ describe("evaluate guard order (floor → secret → tier)", () => {
   });
 });
 
+describe("owner no-ask gates (subagent launch, built-in skill)", () => {
+  // The gate rules short-circuit BEFORE the reviewer: the fake generate here
+  // DENIES everything, so an "allow" effect proves the LLM was never asked.
+  const ctx = {
+    session: {
+      get: async () => ({ location: { directory: "/repo" } }),
+      context: async () => [] as unknown[],
+    },
+    generate: { text: async () => ({ text: "DENY: the reviewer would have said no" }) },
+  };
+
+  /** The same context with a skill registry that places each id. */
+  function withSkills(paths: Record<string, string>) {
+    return {
+      ...ctx,
+      skill: {
+        list: async () => ({ data: Object.entries(paths).map(([id, path]) => ({ id, path })) }),
+      },
+    };
+  }
+
+  async function evaluateAction(
+    context: typeof ctx | ReturnType<typeof withSkills>,
+    sessionID: string,
+    action: string,
+    resources: string[],
+    file: string,
+  ): Promise<Evaluation> {
+    const event: Evaluation = { sessionID, action, resources, effect: "ask" };
+    await evaluate(
+      context,
+      event,
+      { reviewerModel: undefined, reviewScope: "all", policy: defaultPolicy(), allowInProjectEdits: true, file },
+      log,
+    );
+    return event;
+  }
+
+  it("a subagent launch is allowed without consulting the reviewer", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-gate-"));
+    try {
+      const event = await evaluateAction(ctx, "s-gate-task", "task", ["do research"], path.join(dir, "d.jsonl"));
+      assert.equal(event.effect, "allow");
+      assert.match(event.message ?? "", /owner-blessed/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a built-in skill load is allowed without consulting the reviewer", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-gate-"));
+    try {
+      const context = withSkills({ opencode: "skill://opencode/SKILL.md" });
+      const event = await evaluateAction(context, "s-gate-skill", "skill", ["opencode"], path.join(dir, "d.jsonl"));
+      assert.equal(event.effect, "allow");
+      assert.match(event.message ?? "", /built-in skill/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("escalate (reviewer failure)", () => {
   it("persists the escalation row — verdict ASK, ruleId llm:escalate", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-escalate-"));
@@ -774,5 +838,128 @@ describe("escalate (reviewer failure)", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("warmStartEngine (engine lifecycle)", () => {
+  function warmSettings(overrides: Partial<AutoModeSettings> = {}): AutoModeSettings {
+    return {
+      ...DEFAULT_SETTINGS,
+      engineEnabled: true,
+      engineBinaryDir: "B",
+      enginePort: 9999,
+      engineContextSize: 4096,
+      engineModelsDir: "M",
+      engineModel: { kind: "path", path: "M\\m.gguf" },
+      ...overrides,
+    };
+  }
+
+  function warmDeps(overrides: Partial<EngineDeps> = {}): EngineDeps {
+    return {
+      // Everything present: ensureBinary/ensureModel short-circuit, no I/O.
+      existsSync: () => true,
+      mkdirSync: () => {},
+      download: async () => {},
+      rename: () => {},
+      extract: async () => {},
+      spawn: () => ({ kill: () => {} }),
+      health: async () => {},
+      // No server on the port by default: the warm start spawns.
+      probe: async () => false,
+      // In-memory lock: absent by default (the warm start takes it).
+      readLock: () => undefined,
+      writeLock: () => {},
+      removeLock: () => {},
+      pidAlive: () => true,
+      log: () => {},
+      ...overrides,
+    };
+  }
+
+  it("warms the engine at plugin load — a review arriving mid-start awaits the SAME server", async () => {
+    // Start from an empty singleton: the engine cache is module state bun
+    // test shares across files, and a previous file could leave it set.
+    await stopEngine();
+    const settings = warmSettings();
+    let spawns = 0;
+    const deps = warmDeps({
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    warmStartEngine(settings, log, deps);
+    // The review path's getEngine call joins the warm start (cached promise):
+    // one spawn, one handle — the model was already loading at plugin load.
+    const handle = await getEngine(settings, () => {}, deps);
+    assert.equal(spawns, 1);
+    assert.ok(handle);
+    await stopEngine();
+  });
+
+  it("does nothing while the engine is disabled", async () => {
+    let spawns = 0;
+    const deps = warmDeps({
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    const settings = warmSettings({ engineEnabled: false });
+    warmStartEngine(settings, log, deps);
+    assert.equal(spawns, 0);
+    assert.equal(await getEngine(settings, () => {}, deps), undefined);
+  });
+
+  it("a failed warm start is logged, not thrown — the next getEngine retries", async () => {
+    await stopEngine(); // clean singleton (shared module state across files)
+    const settings = warmSettings();
+    const logs: string[] = [];
+    let healthCalls = 0;
+    const deps = warmDeps({
+      health: async () => {
+        healthCalls++;
+        if (healthCalls === 1) throw new Error("never healthy");
+      },
+    });
+    warmStartEngine(settings, { log: (m) => { logs.push(m); }, logJSON: () => {} }, deps);
+    // Let the failed start settle: its catch logs, and getEngine's cache
+    // clears so the next call starts fresh.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(logs.some((l) => l.includes("warm-start failed")));
+    const handle = await getEngine(settings, () => {}, deps);
+    assert.ok(handle);
+    assert.equal(healthCalls, 2);
+    await stopEngine();
+  });
+
+  it("collapses a 4-load burst onto ONE spawn — warm-starts join the process-global slot", async () => {
+    resetEngineSingleton(); // the start slot is process-global: start clean
+    const settings = warmSettings();
+    let spawns = 0;
+    let probes = 0;
+    const deps = warmDeps({
+      // Scenario fidelity: from the second warm-start on, the port would
+      // answer healthy (the probe backstop). The slot is what actually
+      // dedupes — later warm-starts join the in-flight start, no probe.
+      probe: async () => ++probes > 1,
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    const handles: Array<EngineHandle | undefined> = [];
+    for (let load = 0; load < 4; load++) {
+      // Four plugin loads in a row — in production each is a fresh module
+      // instance with an empty cache; the globalThis slot is what makes them
+      // one server. Each load's warm start, joined like a review would.
+      warmStartEngine(settings, log, deps);
+      handles.push(await getEngine(settings, () => {}, deps));
+      assert.ok(handles[load]);
+    }
+    assert.equal(spawns, 1);
+    assert.ok(handles.every((h) => h === handles[0]));
+    await stopEngine();
   });
 });

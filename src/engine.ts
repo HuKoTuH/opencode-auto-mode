@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import * as net from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
@@ -42,7 +44,9 @@ export function binaryAssetName(
 
 // Plugin root (the directory holding src/). fileURLToPath, not URL.pathname:
 // on Windows pathname keeps a leading "/" that node:fs then cannot stat.
-const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
+// Exported: the trusted-boundary rule (trustOwnConfig) makes this directory
+// editable, and src/index.ts is where that option is wired.
+export const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 export function resolveBinaryDir(settings: AutoModeSettings): string {
   return settings.engineBinaryDir || path.join(PLUGIN_ROOT, "engine", "bin");
@@ -81,15 +85,91 @@ export interface EngineDeps {
   extract: (archive: string, destDir: string) => Promise<void>;
   /** Start llama-server; the handle only needs kill(). */
   spawn: (exe: string, args: string[]) => { kill(): void };
-  /** Resolve once llama-server answers /health; reject when it never does. */
-  health: (base: string) => Promise<void>;
+  /** True when the engine port already serves a healthy llama-server: a TCP
+   * connect first (refused = nothing listening = false fast), then /health
+   * polling while something listens. The fast path for an ALREADY-LISTENING
+   * server — llama-server binds only AFTER the model loads, so a refused
+   * connect cannot see a sibling mid-start; the lock file does. */
+  probe: (base: string) => Promise<boolean>;
+  /** Resolve once llama-server answers /health within timeoutMs; reject when
+   * it never does. */
+  health: (base: string, timeoutMs: number) => Promise<void>;
+  /** Cross-realm start lock (engine.lock): the realm starting the server
+   * writes { pid, ts }; siblings consult it instead of spawning. The test
+   * seam — pins run the lock in memory, not the real tmpdir file. */
+  readLock: () => EngineLock | undefined;
+  writeLock: (lock: EngineLock) => void;
+  removeLock: () => void;
+  /** Whether a pid is still alive (process.kill(pid, 0) semantics). */
+  pidAlive: (pid: number) => boolean;
   log: (message: string) => void;
+}
+
+/** The cross-realm start lock's payload: who is starting, and when. */
+export interface EngineLock {
+  pid: number;
+  ts: number;
 }
 
 /** How long the health poll waits for the model to load (CPU can be slow). */
 const HEALTH_TIMEOUT_MS = 180_000;
 
-const realDeps: EngineDeps = {
+/**
+ * Port probe, phase 1 — plain TCP connect to the engine port. Refused /
+ * error / timeout = nothing listening, so startEngine spawns immediately
+ * and a cold start pays NO poll window. The bound only catches a half-open
+ * zombie socket; a localhost connect is instant either way.
+ */
+const ENGINE_PROBE_CONNECT_TIMEOUT_MS = 500;
+/**
+ * Port probe, phase 2 — once something LISTENS (an earlier process's server,
+ * or a sibling that finished loading), poll /health until healthy, bounded.
+ */
+const ENGINE_PROBE_HEALTH_TIMEOUT_MS = 15_000;
+/** Pause between phase-2 polls. */
+const ENGINE_PROBE_POLL_MS = 250;
+
+/**
+ * Cross-realm start lock — the same tmpdir convention as decisions.jsonl /
+ * events.log. Holds { pid, ts } of the realm currently starting the server.
+ * llama-server binds its port only AFTER the model loads, so a refused
+ * connect cannot tell a cold start from a sibling mid-start; the lock file
+ * (shared across realms, unlike the globalThis slot) can. Exported for tests.
+ */
+export const ENGINE_LOCK_FILE = path.join(os.tmpdir(), "opencode-auto-mode", "engine.lock");
+
+/** A sibling's lock counts as live while its ts is younger than this. */
+const ENGINE_LOCK_FRESH_MS = 90_000;
+/** How long to wait for a sibling realm's server to become healthy before
+ * taking over and spawning (the sibling's start may have died). */
+const ENGINE_LOCK_WAIT_MS = 15_000;
+
+/**
+ * Phase 1 of the port probe: a plain TCP connect — true when something
+ * listens on the URL's host:port (a sibling llama-server mid-load, or an
+ * earlier process's server). Refused / timeout / error = false.
+ */
+function tcpListening(url: URL): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const socket = net.connect({ host: url.hostname, port: Number(url.port) });
+    const done = (ok: boolean): void => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(ENGINE_PROBE_CONNECT_TIMEOUT_MS, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
+/**
+ * Spawn options for every child the engine starts (tar extract + llama-server):
+ * stdio passthrough, and `windowsHide` so Windows does not pop a console window
+ * for the exe (it flickered on every (re)start otherwise). Exported for tests.
+ */
+export const CHILD_SPAWN_OPTIONS = { stdio: "inherit", windowsHide: true } as const;
+
+export const realDeps: EngineDeps = {
   existsSync: (p) => fs.existsSync(p),
   mkdirSync: (p, opts) => fs.mkdirSync(p, opts),
   download: async (url, dest) => {
@@ -113,14 +193,33 @@ const realDeps: EngineDeps = {
   extract: async (archive, destDir) => {
     // bsdtar (tar on Windows/macOS/Linux) handles both zip and tar.gz.
     await new Promise<void>((resolve, reject) => {
-      const child = spawn("tar", ["-xf", archive, "-C", destDir], { stdio: "inherit" });
+      const child = spawn("tar", ["-xf", archive, "-C", destDir], CHILD_SPAWN_OPTIONS);
       child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`tar exit ${code}`))));
       child.on("error", reject);
     });
   },
-  spawn: (exe, args) => spawn(exe, args, { stdio: "inherit" }),
-  health: async (base) => {
-    const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+  spawn: (exe, args) => spawn(exe, args, CHILD_SPAWN_OPTIONS),
+  probe: async (base) => {
+    // Phase 1 — TCP connect: refused/fails fast = nothing listening = the
+    // caller spawns now (cold start pays nothing).
+    const listening = await tcpListening(new URL(base));
+    if (!listening) return false;
+    // Phase 2 — something listens (a sibling server still loading the model):
+    // poll /health until healthy, bounded.
+    const deadline = Date.now() + ENGINE_PROBE_HEALTH_TIMEOUT_MS;
+    while (true) {
+      try {
+        const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(ENGINE_PROBE_POLL_MS) });
+        if (res.ok) return true;
+      } catch {
+        /* loading — keep polling within the bound */
+      }
+      if (Date.now() > deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, ENGINE_PROBE_POLL_MS));
+    }
+  },
+  health: async (base, timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
     while (true) {
       try {
         const res = await fetch(`${base}/health`);
@@ -130,6 +229,46 @@ const realDeps: EngineDeps = {
       }
       if (Date.now() > deadline) throw new Error("llama-server did not become healthy in time");
       await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  },
+  readLock: () => {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(ENGINE_LOCK_FILE, "utf8"));
+      if (
+        typeof parsed === "object" && parsed !== null &&
+        typeof (parsed as EngineLock).pid === "number" &&
+        typeof (parsed as EngineLock).ts === "number"
+      ) {
+        return parsed as EngineLock;
+      }
+      return undefined;
+    } catch {
+      // Absent or malformed — treat as no lock.
+      return undefined;
+    }
+  },
+  writeLock: (lock) => {
+    try {
+      fs.mkdirSync(path.dirname(ENGINE_LOCK_FILE), { recursive: true });
+      fs.writeFileSync(ENGINE_LOCK_FILE, JSON.stringify(lock));
+    } catch {
+      // Best effort — a lock we cannot write only costs dedupe.
+    }
+  },
+  removeLock: () => {
+    try {
+      fs.rmSync(ENGINE_LOCK_FILE, { force: true });
+    } catch {
+      // Best effort.
+    }
+  },
+  pidAlive: (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      // EPERM: alive but not ours (another user) — still alive.
+      return (err as NodeJS.ErrnoException).code !== "ESRCH";
     }
   },
   log: () => {},
@@ -212,19 +351,89 @@ export interface EngineHandle {
    * after bumping LLAMA_RELEASE_TAG.
    */
   chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string>;
+  /**
+   * Kill the server this handle spawned AND remove the start lock. A handle
+   * bound to a REUSED server (port probe or sibling-lock reuse in
+   * startEngine) has no child of its own — stop() is a no-op there; the
+   * instance that spawned the server owns the kill and the lock.
+   */
   stop(): void;
 }
 
 /**
- * Bring the engine up: make sure the binary and GGUF exist, spawn llama-server,
- * and wait until it answers /health. The returned handle posts to
- * /v1/chat/completions; stop() kills the server.
+ * The chat half of an EngineHandle: one POST to /v1/chat/completions on
+ * `base`. Shared by a spawned handle and a handle bound to a REUSED server —
+ * both post to the same port, so the request shape is identical.
+ */
+function chatOverHttp(base: string, settings: AutoModeSettings): EngineHandle["chat"] {
+  return async (prompt: string, system?: string, signal?: AbortSignal): Promise<string> => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal,
+      body: JSON.stringify({
+        // Trained single-verdict format: system + user turns
+        // (src/reviewPrompt.ts). User-only prompts stay valid for the
+        // smoke scripts and the two-stage fallback.
+        messages: [
+          ...(system ? [{ role: "system", content: system }] : []),
+          { role: "user", content: prompt },
+        ],
+        temperature: 0,
+        stream: false,
+        // llama-server ignores unknown kwargs, so this is harmless for
+        // non-thinking templates; thinking templates honour enable_thinking.
+        chat_template_kwargs: { enable_thinking: settings.engineThinking },
+      }),
+    });
+    if (!res.ok) throw new Error(`llama-server chat failed: ${res.status}`);
+    return parseChatResponse(await res.json());
+  };
+}
+
+/**
+ * Bring the engine up: probe the port for an already-LISTENING healthy
+ * llama-server (fast path); then consult the cross-realm start lock (a
+ * sibling realm mid-start — the port cannot see it, llama-server binds only
+ * after the model loads); otherwise take the lock and spawn. The returned
+ * handle posts to /v1/chat/completions; stop() kills the server AND removes
+ * the lock (a reused handle's stop() is a no-op — its siblings own those).
  */
 export async function startEngine(
   settings: AutoModeSettings,
   log: (m: string) => void,
   deps: EngineDeps = realDeps,
 ): Promise<EngineHandle> {
+  const base = `http://127.0.0.1:${settings.enginePort}`;
+
+  // 1. Port probe — the fast path for an ALREADY-LISTENING server (an
+  // earlier process's server, or a sibling that finished loading): refused
+  // connect costs nothing, listening + healthy → reuse. Refused does NOT
+  // mean "no sibling starting" — the bind comes after the model load, so
+  // the lock below carries that case.
+  if (await deps.probe(base)) {
+    log(`engine: reusing healthy llama-server on port ${settings.enginePort}`);
+    return { chat: chatOverHttp(base, settings), stop: () => {} };
+  }
+
+  // 2. Cross-realm start lock: reload bursts land in sibling JS realms where
+  // neither the globalThis slot nor the port is shared during a load. A live
+  // pid + fresh ts means a sibling is starting the server — wait for its
+  // /health instead of spawning a second one. Stale lock / dead pid / a
+  // sibling that never gets healthy → take over and spawn.
+  const lock = deps.readLock();
+  if (lock && deps.pidAlive(lock.pid) && Date.now() - lock.ts < ENGINE_LOCK_FRESH_MS) {
+    log(`engine: sibling realm (pid ${lock.pid}) is starting the server — waiting for /health`);
+    try {
+      await deps.health(base, ENGINE_LOCK_WAIT_MS);
+      log(`engine: reusing healthy llama-server (sibling realm pid ${lock.pid})`);
+      return { chat: chatOverHttp(base, settings), stop: () => {} };
+    } catch {
+      log("engine: sibling server never became healthy — taking over");
+    }
+  }
+
+  deps.writeLock({ pid: process.pid, ts: Date.now() });
   const exe = await ensureBinary(settings, log, deps);
   const model = await ensureModel(settings, log, deps);
   const args = [
@@ -236,52 +445,59 @@ export async function startEngine(
   if (settings.engineBackend !== "cpu") args.push("--n-gpu-layers", "99");
   log(`engine: spawning llama-server on port ${settings.enginePort}`);
   const child = deps.spawn(exe, args);
-  const base = `http://127.0.0.1:${settings.enginePort}`;
   try {
-    await deps.health(base);
+    await deps.health(base, HEALTH_TIMEOUT_MS);
   } catch (err) {
-    // Don't leave a server running that never became usable.
+    // Don't leave a server running that never became usable — and don't
+    // leave the lock behind: a retry must be able to re-spawn.
     child.kill();
+    deps.removeLock();
     throw err;
   }
   log("engine: llama-server healthy");
   return {
-    async chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string> {
-      const res = await fetch(`${base}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        signal,
-        body: JSON.stringify({
-          // Trained single-verdict format: system + user turns
-          // (src/reviewPrompt.ts). User-only prompts stay valid for the
-          // smoke scripts and the two-stage fallback.
-          messages: [
-            ...(system ? [{ role: "system", content: system }] : []),
-            { role: "user", content: prompt },
-          ],
-          temperature: 0,
-          stream: false,
-          // llama-server ignores unknown kwargs, so this is harmless for
-          // non-thinking templates; thinking templates honour enable_thinking.
-          chat_template_kwargs: { enable_thinking: settings.engineThinking },
-        }),
-      });
-      if (!res.ok) throw new Error(`llama-server chat failed: ${res.status}`);
-      return parseChatResponse(await res.json());
-    },
+    chat: chatOverHttp(base, settings),
     stop(): void {
       child.kill();
+      // Best-effort lock removal rides the kill: dispose (stopEngine →
+      // handle.stop) frees the lock for a later start.
+      deps.removeLock();
     },
   };
 }
 
-let enginePromise: Promise<EngineHandle> | undefined;
+/**
+ * Symbol key for the process-global engine slot — see EngineGlobalScope.
+ */
+const ENGINE_SLOT = Symbol("opencode-auto-mode.engine");
 
 /**
- * Lazy singleton: start on first use when the engine is enabled. Caches the
- * start *promise*, not the handle — two concurrent first reviews must share
- * one llama-server instead of each spawning one on the same port. A failed
- * start clears the cache so the next call retries.
+ * globalThis shape carrying the engine start slot. A plugin reload creates a
+ * NEW module instance with an empty cache, but llama-server is a
+ * PROCESS-level resource: the in-flight/started start promise lives here, so
+ * concurrent AND sequential warm-starts WITHIN one realm join the SAME
+ * promise (one spawn). Reloads can land in sibling realms that do NOT share
+ * globalThis (battle-observed) — the filesystem start lock in startEngine is
+ * the dedupe there (the port probe is the fast path for an already-listening
+ * server), making this slot the in-realm dedupe + backstop, not the whole
+ * story.
+ */
+type EngineGlobalScope = typeof globalThis & {
+  [ENGINE_SLOT]?: Promise<EngineHandle>;
+};
+
+function engineScope(): EngineGlobalScope {
+  return globalThis as EngineGlobalScope;
+}
+
+/**
+ * Process-global lazy singleton: start on first use when the engine is
+ * enabled. The start *promise* (not the handle) lives on globalThis — two
+ * concurrent first reviews must share one llama-server instead of each
+ * spawning one on the same port. A plugin reload in the SAME realm joins the
+ * same promise; a reload in a sibling realm (empty cache, separate
+ * globalThis) falls through to the startEngine cross-realm start lock. A
+ * failed start clears the slot so the next call retries.
  */
 export async function getEngine(
   settings: AutoModeSettings,
@@ -289,24 +505,36 @@ export async function getEngine(
   deps: EngineDeps = realDeps,
 ): Promise<EngineHandle | undefined> {
   if (!settings.engineEnabled) return undefined;
-  if (!enginePromise) {
-    const started = startEngine(settings, log, deps);
-    enginePromise = started;
-    // A failed start clears the cache so the next call retries — but only
+  const scope = engineScope();
+  let started = scope[ENGINE_SLOT];
+  if (!started) {
+    started = startEngine(settings, log, deps);
+    scope[ENGINE_SLOT] = started;
+    // A failed start clears the slot so the next call retries — but only
     // while it is still the cached promise (stopEngine may have swapped in a
     // newer start meanwhile).
     started.catch(() => {
-      if (enginePromise === started) enginePromise = undefined;
+      if (scope[ENGINE_SLOT] === started) scope[ENGINE_SLOT] = undefined;
     });
   }
-  return enginePromise;
+  return started;
 }
 
 export async function stopEngine(): Promise<void> {
-  const promise = enginePromise;
-  enginePromise = undefined;
+  const scope = engineScope();
+  const promise = scope[ENGINE_SLOT];
+  scope[ENGINE_SLOT] = undefined;
   // If the start is still pending, stop the handle once it is up rather than
   // blocking unload on a server that may never become healthy.
   const handle = await promise?.catch(() => undefined);
   handle?.stop();
+}
+
+/**
+ * Test seam: clear the process-global start slot WITHOUT stopping the handle
+ * (its owner stops it via stopEngine). Pins call it first so a start leaked
+ * from an earlier case cannot be served here.
+ */
+export function resetEngineSingleton(): void {
+  engineScope()[ENGINE_SLOT] = undefined;
 }

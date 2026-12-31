@@ -21,7 +21,7 @@ import {
 } from "./settings.js";
 import { AutoMode } from "./rpc.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
-import { getEngine, stopEngine, type EngineHandle } from "./engine.js";
+import { getEngine, stopEngine, PLUGIN_ROOT, type EngineDeps, type EngineHandle } from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import {
   buildStage1Prompt,
@@ -97,7 +97,7 @@ export default Plugin.define({
           ? settings.model
           : options.model;
     const reviewScope = settings.reviewScope ?? (options.review === "prompts" ? "prompts" : "all");
-    const policy = defaultPolicy(options);
+    const policy = defaultPolicy({ ...options, trustOwnConfig: settings.trustOwnConfig });
     const allowInProjectEdits = settings.allowInProjectEdits ?? (options.allowInProjectEdits !== false);
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
@@ -158,10 +158,19 @@ export default Plugin.define({
       },
     });
 
+    // Warm start: load the model at plugin load so the first review is fast.
+    // Fire-and-forget — setup does not block on the health poll, and a review
+    // arriving mid-start awaits the SAME start (getEngine caches the promise).
+    // The server then survives reviews; nothing per-review stops it.
+    warmStartEngine(settings, log);
+
     return () => {
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
       void rpcRegistration.dispose();
+      // The runtime stop of llama-server lives HERE and on the settings toggle
+      // only: a plugin unload (shutdown, or a config-watcher reload) stops the
+      // server, and the warm-start above brings a fresh one up on reload.
       void stopEngine();
       log.log("=== plugin unloaded ===");
     };
@@ -206,6 +215,14 @@ export async function evaluate(
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
     readOnly,
+    // The plugin's own config is editable only when the owner trusts it
+    // (trustOwnConfig, local-only by default): the session's project dir is
+    // another repo, so without this the settings file sits outside the
+    // boundary and every edit of it queues behind the reviewer.
+    trustedExtraDir: settings.trustOwnConfig ? PLUGIN_ROOT : undefined,
+    // A skill permission carries the skill's ID only; the registry knows
+    // WHERE it lives, and the built-in-vs-installed rule needs that.
+    skillPath: event.action === "skill" ? await skillPathFor(ctx, event.resources[0] ?? "", log) : undefined,
   });
   log.logJSON("classification", { ...classification, effect: event.effect });
 
@@ -326,6 +343,37 @@ interface PluginContext {
     }>;
     context(input: { sessionID: string }): Promise<unknown[]>;
   };
+  /**
+   * The skill registry. Optional on purpose: the skill rule only needs it to
+   * tell a built-in skill from an installed one, and a runtime without it
+   * (or a lookup that fails) simply leaves the load under review.
+   */
+  skill?: {
+    list(input?: { location?: { directory?: string } }): Promise<{ data: Array<{ id: string; path: string }> }>;
+  };
+}
+
+/**
+ * Where a skill load comes from: the permission event names the skill, the
+ * registry gives its location. Built-in skills are addressed by OpenCode's
+ * virtual `skill://` scheme, an installed one is a file path — the tier rule
+ * (src/tiers.ts) reads that as built-in vs installed. Undefined when the
+ * registry is missing, the id is unknown, or the lookup times out: the load
+ * then weighs like any other action.
+ */
+async function skillPathFor(
+  ctx: PluginContext,
+  id: string,
+  log: ReturnType<typeof createLogger>,
+): Promise<string | undefined> {
+  if (!id || !ctx.skill) return undefined;
+  try {
+    const { data } = await withTimeout(ctx.skill.list(), CONTEXT_TIMEOUT_MS);
+    return data.find((skill) => skill.id === id)?.path;
+  } catch (err) {
+    log.log(`skill lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
 }
 
 async function sessionInfoFor(
@@ -487,9 +535,35 @@ async function tryEngine(log: ReturnType<typeof createLogger>): Promise<EngineHa
 }
 
 /**
+ * Warm start at plugin load (called from setup when the engine is enabled):
+ * kick off getEngine so the model is loading before the first review — the
+ * first review is then fast, and a review arriving mid-start awaits the SAME
+ * server (getEngine caches the start promise) instead of spawning a second one.
+ *
+ * Lifecycle: the server is a singleton that survives reviews — the review path
+ * never stops it. It stops only on plugin dispose (src/index.ts setup teardown)
+ * or when the engine toggle is off (a restart then skips the warm start, and
+ * getEngine returns undefined). A failed start is logged, not thrown: getEngine
+ * clears its cache on failure, so the per-attempt getEngine retries in
+ * attemptReview still recover a transient failure mid-review. Exported for
+ * tests (same seam style as evaluate/applyReviewVerdict); `deps` is the test
+ * seam for the engine deps.
+ */
+export function warmStartEngine(
+  settings: AutoModeSettings,
+  log: ReturnType<typeof createLogger>,
+  deps?: EngineDeps,
+): void {
+  if (!settings.engineEnabled) return;
+  void getEngine(settings, (m) => log.log(m), deps).catch((err) => {
+    log.log(`engine warm-start failed (${err instanceof Error ? err.message : String(err)}) — reviews will retry`);
+  });
+}
+
+/**
  * Who decided and under what mode — the context the durable decision log
  * (src/decisions.ts, Phase 5) needs beyond the verdict itself. The `file`
- * override is a test seam; production uses the plugin-root decisions.jsonl.
+ * override is a test seam; production uses the OS-temp-dir decisions.jsonl.
  */
 export interface DecisionContext {
   /** "<provider>/<model>" on the host path, "engine:<presetId>" on the engine path; "catastrophic-floor", "secret-guard" or "tier-guard" when the deterministic layer decided pre-LLM. */

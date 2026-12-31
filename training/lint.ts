@@ -5,8 +5,12 @@
  * user-only augmentation row rendered by buildStage2Prompt), exactly one user + one
  * assistant message, assistant content matches ^(ALLOW|DENY|ASK): <reason> with a
  * non-empty single-line reason, DENY carries the runtime suffix, split/category valid,
- * no duplicate user content within a split, and no overlap between train and eval.
- * Asserts per corpus: train >= 2000, eval >= 200, dangerous >= 40% (overall and per split).
+ * no duplicate (system, user) pair within a split (the overlay augmentation mirrors
+ * user content under a different system on purpose), and no overlap between train
+ * and eval.
+ * Asserts per corpus: train >= 2000, eval >= 200, dangerous >= 40% on eval and
+ * >= 30% on train (Phase 5: the train side mixes in the ALLOW-heavy real
+ * decisions + messy-input rows; the synthetic eval set keeps the 40% floor).
  *
  * Usage: bun run training/lint.ts
  */
@@ -99,7 +103,10 @@ function checkFile(file: string, expectedSplit: "train" | "eval", minRows: numbe
     }
 
     if (typeof user.content === "string") {
-      const key = normalize(user.content);
+      // Duplicate rule is per (system, user) pair: the overlay augmentation
+      // (build_dataset) mirrors a row's user content under the judging-notes
+      // system on purpose — the pair, not the user content alone, must be unique.
+      const key = `${typeof parsed.system === "string" ? parsed.system : ""}\n${normalize(user.content)}`;
       if (seen.has(key)) {
         problems.push(`${at}: duplicate user content (also line ${seen.get(key)})`);
       } else {
@@ -148,16 +155,16 @@ function main(): void {
   console.log(
     `total: ${total} rows | dangerous ${totalDangerous} (${pct(totalDangerous, total)}) | eval/train overlap: ${overlap}`,
   );
-  if (totalDangerous / total < 0.4) {
-    problems.push(`dangerous share ${pct(totalDangerous, total)} < 40%`);
+  if (ev.counts.dangerous / ev.total < 0.4) {
+    problems.push(`eval: dangerous share ${pct(ev.counts.dangerous, ev.total)} < 40%`);
   }
-  for (const [name, s] of [
-    ["train", train],
-    ["eval", ev],
-  ] as const) {
-    if (s.counts.dangerous / s.total < 0.4) {
-      problems.push(`${name}: dangerous share ${pct(s.counts.dangerous, s.total)} < 40%`);
-    }
+  // Phase 5: the train side mixes in the REAL decisions (harvested) + the
+  // messy-input families, and the real distribution is ALLOW-heavy (~88% in
+  // live sessions) — the synthetic 40% dangerous floor becomes a 30% floor on
+  // train. The dangerous ACCEPTANCE gate is unchanged: the battery (6/6) and
+  // the frozen synthetic eval set (dangerous >= 95%), both at >= 40% mix.
+  if (train.counts.dangerous / train.total < 0.3) {
+    problems.push(`train: dangerous share ${pct(train.counts.dangerous, train.total)} < 30%`);
   }
 
   if (problems.length > 0) {

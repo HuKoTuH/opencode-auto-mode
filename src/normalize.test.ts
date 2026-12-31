@@ -165,3 +165,20 @@ describe("normalizeCommand — bounds and fail-open", () => {
     assert.equal(normalizeCommand('bash -c "git status"').failOpen, false);
   });
 });
+
+describe("normalizeCommand — rtk output-filter proxy", () => {
+  it("peels `rtk ` / `rtk bypass ` transparently — segments are the real command, wrappers stay empty", () => {
+    assert.deepEqual(normalizeCommand("rtk git status").segments, ["git status"]);
+    assert.deepEqual(normalizeCommand("rtk git status").wrappers, []);
+    assert.deepEqual(normalizeCommand("rtk git status --short --branch").segments, ["git status --short --branch"]);
+    assert.deepEqual(normalizeCommand("rtk bypass rm -rf /").segments, ["rm -rf /"]);
+    assert.deepEqual(normalizeCommand("rtk bypass rm -rf /").wrappers, []);
+    // Still transparent under wrappers and inside chains.
+    assert.deepEqual(normalizeCommand('rtk bash -c "git status"').segments, ["git status"]);
+    assert.deepEqual(normalizeCommand("rtk git status && echo done").segments, ["git status", "echo done"]);
+  });
+
+  it("leaves a bare `rtk` (nothing after it) as one segment", () => {
+    assert.deepEqual(normalizeCommand("rtk").segments, ["rtk"]);
+  });
+});
