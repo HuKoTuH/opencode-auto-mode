@@ -6,9 +6,12 @@
  * REAL allow/deny/ask distribution, so every finalized reviewer verdict is
  * also appended here, one JSON line per decision, across sessions.
  *
- * Storage convention matches auto-mode-settings.json: a runtime file at the
- * plugin root (gitignored), NOT in the global config and NOT in the 10-min
- * cache. The log is append-only; the cap below keeps it bounded — when the
+ * Storage convention matches logger.ts / state.ts: a runtime file under the
+ * OS temp dir, OUTSIDE the plugin root — the config watcher reloads the
+ * plugin on writes inside the watched dirs, and a per-review write at the
+ * plugin root meant reload -> dispose -> llama-server killed -> respawn on
+ * the next review. NOT in the global config and NOT in the 10-min cache.
+ * The log is append-only; the cap below keeps it bounded — when the
  * file grows past DECISIONS_MAX_BYTES (or DECISIONS_MAX_ENTRIES at
  * compaction), the oldest lines are dropped. Write failures are non-fatal:
  * a decision must never crash the review because the log would not write.
@@ -21,8 +24,8 @@
  * through untouched and readers ignore what they do not know.
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { redactRow, type ExplainTrace } from "./audit.js";
 
 export type Verdict = "ALLOW" | "DENY" | "ASK";
@@ -54,10 +57,10 @@ export interface PersistedDecision {
   [key: string]: unknown;
 }
 
-// Same convention as settings.ts: a runtime file at the plugin root
-// (parent of src/), gitignored. fileURLToPath, not URL.pathname — on Windows
-// pathname keeps a leading "/" and node:fs resolves it against the drive root.
-export const DECISIONS_FILE = fileURLToPath(new URL("../decisions.jsonl", import.meta.url));
+// Same convention as logger.ts / state.ts: under the OS temp dir, outside the
+// watched plugin root — a write there reloads the plugin (dispose stops
+// llama-server), so a per-review write must not sit in the watched dir.
+export const DECISIONS_FILE = path.join(os.tmpdir(), "opencode-auto-mode", "decisions.jsonl");
 
 /** Cap: the log is rewritten (oldest lines dropped) once it exceeds this size. */
 export const DECISIONS_MAX_BYTES = 5 * 1024 * 1024;

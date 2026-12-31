@@ -287,7 +287,8 @@ nuanced/ambiguous judgment; the floor catches what regex or the model can miss.
   protection** (default on).
 - **Audit / explain**: every verdict carries a `ruleId` + a short explain
   trace (which rule fired, on which segment, why). Finalized decisions are
-  appended to `decisions.jsonl` (plugin root, git-ignored) with secret values
+  appended to `decisions.jsonl` (OS temp dir, like the logs — outside the
+  watched plugin root) with secret values
   redacted and size/count retention; `bun run training/harvest.ts` turns real
   decisions into labelled training rows (`training/data/harvested.jsonl`,
   separate from the shipped dataset).
@@ -359,7 +360,7 @@ For local development, point the package field at the local checkout:
 | `src/reviewPrompt.ts` | The trained single-verdict prompt format (system + user): canonical system prompt + request renderer, shared by the engine review path and `training/` |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, ALLOW/DENY/ASK parsing, and the verdict → stage-1 derivation for the engine path |
 | `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |
-| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle, lazy singleton (`engineEnabled`) |
+| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle (filesystem start lock cross-realm + process-global slot in-realm + TCP-connect probe), lazy singleton (`engineEnabled`) |
 | `src/transcript.ts` | Minimal transcript builder: recent user messages + tool calls only (assistant prose/outputs stripped) |
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |
