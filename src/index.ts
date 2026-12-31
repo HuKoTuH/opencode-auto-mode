@@ -10,9 +10,9 @@ import { recordDecision } from "./state.js";
 import { appendDecision, type Verdict } from "./decisions.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
-import { BUILTIN_MODEL, loadSettingsDetailed, variantForMode, type SafetyLevel } from "./settings.js";
+import { BUILTIN_MODEL, loadSettingsDetailed, variantForMode, type AutoModeSettings, type SafetyLevel } from "./settings.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
-import { getEngine, stopEngine, type EngineHandle } from "./engine.js";
+import { getEngine, stopEngine, type EngineDeps, type EngineHandle } from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import {
   buildStage1Prompt,
@@ -116,9 +116,18 @@ export default Plugin.define({
       }
     });
 
+    // Warm start: load the model at plugin load so the first review is fast.
+    // Fire-and-forget — setup does not block on the health poll, and a review
+    // arriving mid-start awaits the SAME start (getEngine caches the promise).
+    // The server then survives reviews; nothing per-review stops it.
+    warmStartEngine(settings, log);
+
     return () => {
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
+      // The runtime stop of llama-server lives HERE and on the settings toggle
+      // only: a plugin unload (shutdown, or a config-watcher reload) stops the
+      // server, and the warm-start above brings a fresh one up on reload.
       void stopEngine();
       log.log("=== plugin unloaded ===");
     };
@@ -441,6 +450,32 @@ async function tryEngine(log: ReturnType<typeof createLogger>): Promise<EngineHa
     log.log(`engine unavailable (${err instanceof Error ? err.message : String(err)}) — two-stage review path`);
     return undefined;
   }
+}
+
+/**
+ * Warm start at plugin load (called from setup when the engine is enabled):
+ * kick off getEngine so the model is loading before the first review — the
+ * first review is then fast, and a review arriving mid-start awaits the SAME
+ * server (getEngine caches the start promise) instead of spawning a second one.
+ *
+ * Lifecycle: the server is a singleton that survives reviews — the review path
+ * never stops it. It stops only on plugin dispose (src/index.ts setup teardown)
+ * or when the engine toggle is off (a restart then skips the warm start, and
+ * getEngine returns undefined). A failed start is logged, not thrown: getEngine
+ * clears its cache on failure, so the per-attempt getEngine retries in
+ * attemptReview still recover a transient failure mid-review. Exported for
+ * tests (same seam style as evaluate/applyReviewVerdict); `deps` is the test
+ * seam for the engine deps.
+ */
+export function warmStartEngine(
+  settings: AutoModeSettings,
+  log: ReturnType<typeof createLogger>,
+  deps?: EngineDeps,
+): void {
+  if (!settings.engineEnabled) return;
+  void getEngine(settings, (m) => log.log(m), deps).catch((err) => {
+    log.log(`engine warm-start failed (${err instanceof Error ? err.message : String(err)}) — reviews will retry`);
+  });
 }
 
 /**

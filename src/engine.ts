@@ -89,7 +89,14 @@ export interface EngineDeps {
 /** How long the health poll waits for the model to load (CPU can be slow). */
 const HEALTH_TIMEOUT_MS = 180_000;
 
-const realDeps: EngineDeps = {
+/**
+ * Spawn options for every child the engine starts (tar extract + llama-server):
+ * stdio passthrough, and `windowsHide` so Windows does not pop a console window
+ * for the exe (it flickered on every (re)start otherwise). Exported for tests.
+ */
+export const CHILD_SPAWN_OPTIONS = { stdio: "inherit", windowsHide: true } as const;
+
+export const realDeps: EngineDeps = {
   existsSync: (p) => fs.existsSync(p),
   mkdirSync: (p, opts) => fs.mkdirSync(p, opts),
   download: async (url, dest) => {
@@ -113,12 +120,12 @@ const realDeps: EngineDeps = {
   extract: async (archive, destDir) => {
     // bsdtar (tar on Windows/macOS/Linux) handles both zip and tar.gz.
     await new Promise<void>((resolve, reject) => {
-      const child = spawn("tar", ["-xf", archive, "-C", destDir], { stdio: "inherit" });
+      const child = spawn("tar", ["-xf", archive, "-C", destDir], CHILD_SPAWN_OPTIONS);
       child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`tar exit ${code}`))));
       child.on("error", reject);
     });
   },
-  spawn: (exe, args) => spawn(exe, args, { stdio: "inherit" }),
+  spawn: (exe, args) => spawn(exe, args, CHILD_SPAWN_OPTIONS),
   health: async (base) => {
     const deadline = Date.now() + HEALTH_TIMEOUT_MS;
     while (true) {

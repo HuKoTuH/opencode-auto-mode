@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, withTimeout, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { getEngine, stopEngine, type EngineDeps } from "./engine.js";
+import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
 import { FAIL_OPEN_FACT, type ExplainTrace } from "./audit.js";
 import { classify } from "./tiers.js";
@@ -774,5 +776,92 @@ describe("escalate (reviewer failure)", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("warmStartEngine (engine lifecycle)", () => {
+  function warmSettings(overrides: Partial<AutoModeSettings> = {}): AutoModeSettings {
+    return {
+      ...DEFAULT_SETTINGS,
+      engineEnabled: true,
+      engineBinaryDir: "B",
+      enginePort: 9999,
+      engineContextSize: 4096,
+      engineModelsDir: "M",
+      engineModel: { kind: "path", path: "M\\m.gguf" },
+      ...overrides,
+    };
+  }
+
+  function warmDeps(overrides: Partial<EngineDeps> = {}): EngineDeps {
+    return {
+      // Everything present: ensureBinary/ensureModel short-circuit, no I/O.
+      existsSync: () => true,
+      mkdirSync: () => {},
+      download: async () => {},
+      rename: () => {},
+      extract: async () => {},
+      spawn: () => ({ kill: () => {} }),
+      health: async () => {},
+      log: () => {},
+      ...overrides,
+    };
+  }
+
+  it("warms the engine at plugin load — a review arriving mid-start awaits the SAME server", async () => {
+    // Start from an empty singleton: the engine cache is module state bun
+    // test shares across files, and a previous file could leave it set.
+    await stopEngine();
+    const settings = warmSettings();
+    let spawns = 0;
+    const deps = warmDeps({
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    warmStartEngine(settings, log, deps);
+    // The review path's getEngine call joins the warm start (cached promise):
+    // one spawn, one handle — the model was already loading at plugin load.
+    const handle = await getEngine(settings, () => {}, deps);
+    assert.equal(spawns, 1);
+    assert.ok(handle);
+    await stopEngine();
+  });
+
+  it("does nothing while the engine is disabled", async () => {
+    let spawns = 0;
+    const deps = warmDeps({
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    const settings = warmSettings({ engineEnabled: false });
+    warmStartEngine(settings, log, deps);
+    assert.equal(spawns, 0);
+    assert.equal(await getEngine(settings, () => {}, deps), undefined);
+  });
+
+  it("a failed warm start is logged, not thrown — the next getEngine retries", async () => {
+    await stopEngine(); // clean singleton (shared module state across files)
+    const settings = warmSettings();
+    const logs: string[] = [];
+    let healthCalls = 0;
+    const deps = warmDeps({
+      health: async () => {
+        healthCalls++;
+        if (healthCalls === 1) throw new Error("never healthy");
+      },
+    });
+    warmStartEngine(settings, { log: (m) => { logs.push(m); }, logJSON: () => {} }, deps);
+    // Let the failed start settle: its catch logs, and getEngine's cache
+    // clears so the next call starts fresh.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(logs.some((l) => l.includes("warm-start failed")));
+    const handle = await getEngine(settings, () => {}, deps);
+    assert.ok(handle);
+    assert.equal(healthCalls, 2);
+    await stopEngine();
   });
 });

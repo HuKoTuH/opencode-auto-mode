@@ -312,6 +312,31 @@ describe("getEngine", () => {
     await stopEngine();
   });
 
+  it("returns the SAME handle on later calls — a running server survives reviews", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    const { deps, spawned, stops } = recordingDeps({ "M\\m.gguf": "" });
+    const first = await getEngine(settings, () => {}, deps);
+    // Later reviews: the same handle, no second spawn, nothing stopped — the
+    // review path never stops the server.
+    const second = await getEngine(settings, () => {}, deps);
+    const third = await getEngine(settings, () => {}, deps);
+    assert.equal(spawned.length, 1);
+    assert.equal(first, second);
+    assert.equal(second, third);
+    assert.equal(stops(), 0);
+    // The runtime stopper is dispose (stopEngine) only — after it, the next
+    // getEngine starts a fresh server.
+    await stopEngine();
+    assert.equal(stops(), 1);
+    const fresh = await getEngine(settings, () => {}, deps);
+    assert.equal(spawned.length, 2);
+    assert.notEqual(fresh, first);
+    // Clean up through stopEngine (not fresh.stop()): the singleton cache is
+    // module state that bun test shares across files — a leaked handle here
+    // would be served to the next file's tests.
+    await stopEngine();
+  });
+
   it("retries the start after a failed one", async () => {
     const settings = engineSettings({ engineEnabled: true });
     let healthCalls = 0;
