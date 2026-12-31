@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as net from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
@@ -81,9 +82,11 @@ export interface EngineDeps {
   extract: (archive: string, destDir: string) => Promise<void>;
   /** Start llama-server; the handle only needs kill(). */
   spawn: (exe: string, args: string[]) => { kill(): void };
-  /** True when a llama-server already answers /health on the port within the
-   * probe window (backstop for the cross-process / stale-slot case); false
-   * when nothing healthy answers in time. */
+  /** True when the engine port already serves a healthy llama-server: a TCP
+   * connect first (refused = nothing listening = false fast), then /health
+   * polling while something listens (a sibling server mid-load). The
+   * cross-realm dedupe — the globalThis start slot is not shared across
+   * sibling plugin realms. */
   probe: (base: string) => Promise<boolean>;
   /** Resolve once llama-server answers /health; reject when it never does. */
   health: (base: string) => Promise<void>;
@@ -94,16 +97,40 @@ export interface EngineDeps {
 const HEALTH_TIMEOUT_MS = 180_000;
 
 /**
- * Port-probe window: how long startEngine waits for an EXISTING llama-server
- * on the port to answer /health before spawning its own. This is the
- * BACKSTOP — the primary dedupe for reload bursts is the process-global
- * start slot (getEngine), because spawn-to-healthy (measured 1-8 s across
- * battles) can outlast any sane window. The probe covers the cross-process /
- * stale-slot case: a healthy server left by an earlier process is reused.
+ * Port probe, phase 1 — plain TCP connect to the engine port. Refused /
+ * error / timeout = nothing listening, so startEngine spawns immediately
+ * and a cold start pays NO poll window. The bound only catches a half-open
+ * zombie socket; a localhost connect is instant either way.
  */
-const ENGINE_PROBE_TIMEOUT_MS = 5_000;
-/** Pause between probe polls inside the window. */
+const ENGINE_PROBE_CONNECT_TIMEOUT_MS = 500;
+/**
+ * Port probe, phase 2 — once something LISTENS (a sibling llama-server still
+ * loading the model), poll /health until healthy, bounded. This is the
+ * cross-realm dedupe: reload bursts can land in sibling JS realms where the
+ * process-global start slot (getEngine) is not shared, and the port is the
+ * one resource all realms see.
+ */
+const ENGINE_PROBE_HEALTH_TIMEOUT_MS = 15_000;
+/** Pause between phase-2 polls. */
 const ENGINE_PROBE_POLL_MS = 250;
+
+/**
+ * Phase 1 of the port probe: a plain TCP connect — true when something
+ * listens on the URL's host:port (a sibling llama-server mid-load, or an
+ * earlier process's server). Refused / timeout / error = false.
+ */
+function tcpListening(url: URL): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const socket = net.connect({ host: url.hostname, port: Number(url.port) });
+    const done = (ok: boolean): void => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(ENGINE_PROBE_CONNECT_TIMEOUT_MS, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
 
 /**
  * Spawn options for every child the engine starts (tar extract + llama-server):
@@ -143,13 +170,19 @@ export const realDeps: EngineDeps = {
   },
   spawn: (exe, args) => spawn(exe, args, CHILD_SPAWN_OPTIONS),
   probe: async (base) => {
-    const deadline = Date.now() + ENGINE_PROBE_TIMEOUT_MS;
+    // Phase 1 — TCP connect: refused/fails fast = nothing listening = the
+    // caller spawns now (cold start pays nothing).
+    const listening = await tcpListening(new URL(base));
+    if (!listening) return false;
+    // Phase 2 — something listens (a sibling server still loading the model):
+    // poll /health until healthy, bounded.
+    const deadline = Date.now() + ENGINE_PROBE_HEALTH_TIMEOUT_MS;
     while (true) {
       try {
         const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(ENGINE_PROBE_POLL_MS) });
         if (res.ok) return true;
       } catch {
-        /* nothing healthy on the port (yet) — keep probing within the window */
+        /* loading — keep polling within the bound */
       }
       if (Date.now() > deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, ENGINE_PROBE_POLL_MS));
@@ -302,14 +335,15 @@ export async function startEngine(
 ): Promise<EngineHandle> {
   const base = `http://127.0.0.1:${settings.enginePort}`;
 
-  // Port-probe backstop: the process-global start slot (getEngine) is the
-  // primary dedupe for reload bursts; the probe catches the cross-process /
-  // stale-slot case — a healthy server already on the port (left by an
-  // earlier process, or after the slot was cleared) is OURS (same model/
-  // port): bind a handle to it instead of spawning a second one on the same
-  // port. The reused handle has no child reference, so its stop() is a
-  // no-op — the instance that spawned the server owns the kill (dispose-only
-  // stop).
+  // Port probe — the dedupe that works across realms: reload bursts can land
+  // in sibling JS realms where the globalThis start slot (getEngine) is not
+  // shared (battle: 4 sibling llama-server.exe processes, same parent, after
+  // a restart). Connect refused = nothing listening = spawn now (cold start
+  // pays nothing); connect succeeds = a sibling server is mid-load (or an
+  // earlier process left one behind) — poll /health until healthy and bind a
+  // handle to it instead of spawning a second one on the same port. The
+  // reused handle has no child reference, so its stop() is a no-op — the
+  // instance that spawned the server owns the kill (dispose-only stop).
   if (await deps.probe(base)) {
     log(`engine: reusing healthy llama-server on port ${settings.enginePort}`);
     return { chat: chatOverHttp(base, settings), stop: () => {} };
@@ -351,9 +385,11 @@ const ENGINE_SLOT = Symbol("opencode-auto-mode.engine");
  * globalThis shape carrying the engine start slot. A plugin reload creates a
  * NEW module instance with an empty cache, but llama-server is a
  * PROCESS-level resource: the in-flight/started start promise lives here, so
- * concurrent AND sequential-across-reload warm-starts join the SAME promise
- * (one spawn). The port-probe in startEngine stays as a backstop for the
- * cross-process / stale-slot case.
+ * concurrent AND sequential warm-starts WITHIN one realm join the SAME
+ * promise (one spawn). Reloads can land in sibling realms that do NOT share
+ * globalThis (battle-observed) — the startEngine TCP-connect probe is the
+ * dedupe there, making this slot the in-realm dedupe + backstop, not the
+ * whole story.
  */
 type EngineGlobalScope = typeof globalThis & {
   [ENGINE_SLOT]?: Promise<EngineHandle>;
@@ -367,9 +403,10 @@ function engineScope(): EngineGlobalScope {
  * Process-global lazy singleton: start on first use when the engine is
  * enabled. The start *promise* (not the handle) lives on globalThis — two
  * concurrent first reviews must share one llama-server instead of each
- * spawning one on the same port, and so must warm-starts from four plugin
- * loads in a row (each a fresh module instance in production). A failed
- * start clears the slot so the next call retries.
+ * spawning one on the same port. A plugin reload in the SAME realm joins the
+ * same promise; a reload in a sibling realm (empty cache, separate
+ * globalThis) falls through to the startEngine port probe. A failed start
+ * clears the slot so the next call retries.
  */
 export async function getEngine(
   settings: AutoModeSettings,

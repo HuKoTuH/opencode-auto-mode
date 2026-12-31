@@ -149,7 +149,9 @@ describe("ensureModel", () => {
   });
 });
 
-import { startEngine, getEngine, stopEngine, resetEngineSingleton } from "./engine.js";
+import * as net from "node:net";
+import * as http from "node:http";
+import { startEngine, getEngine, stopEngine, resetEngineSingleton, realDeps, type EngineHandle } from "./engine.js";
 
 function engineSettings(overrides: Partial<AutoModeSettings> = {}): AutoModeSettings {
   return {
@@ -355,6 +357,89 @@ describe("startEngine port-probe reuse", () => {
     assert.notEqual(a, b);
     a.stop();
     b.stop();
+  });
+
+  it("collapses a 4-load cross-realm burst onto ONE spawn — loads 2-4 reuse the listening sibling", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let spawns = 0;
+    let kills = 0;
+    let probes = 0;
+    const deps = fakeDeps({ "M\\m.gguf": "" }, {
+      // Sibling realms: no shared slot, so EVERY load probes the port.
+      // Load 1: nothing listening yet -> spawn. Loads 2-4: the first server
+      // listens and its /health goes ok -> probe true -> reuse.
+      probe: async () => ++probes > 1,
+      spawn: () => {
+        spawns++;
+        return { kill: () => { kills++; } };
+      },
+    });
+    const handles: EngineHandle[] = [];
+    for (let load = 0; load < 4; load++) {
+      handles.push(await startEngine(settings, () => {}, deps));
+    }
+    assert.equal(spawns, 1);
+    // Loads 2-4 bound to the first server — their stops are no-ops...
+    handles[1].stop();
+    handles[2].stop();
+    handles[3].stop();
+    assert.equal(kills, 0);
+    // ...the spawner owns the kill.
+    handles[0].stop();
+    assert.equal(kills, 1);
+  });
+});
+
+/** An ephemeral port nothing listens on anymore (refused-connect pin). */
+function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address() as net.AddressInfo;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+/** An HTTP server answering `failures` 503s before 200 — a sibling
+ * llama-server that listens but is not healthy yet. */
+function loadingHttpServer(failures: number): Promise<{ port: number; server: http.Server }> {
+  return new Promise((resolve) => {
+    let served = 0;
+    const server = http.createServer((_req, res) => {
+      served++;
+      if (served <= failures) {
+        res.writeHead(503);
+        res.end("loading");
+      } else {
+        res.writeHead(200);
+        res.end("healthy");
+      }
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as net.AddressInfo;
+      resolve({ port, server });
+    });
+  });
+}
+
+describe("realDeps.probe (TCP connect + health poll)", () => {
+  it("cold start: nothing listening -> connect refused -> false fast (no window tax)", async () => {
+    const port = await freePort();
+    const t0 = Date.now();
+    assert.equal(await realDeps.probe(`http://127.0.0.1:${port}`), false);
+    // Refused must cost ~instantly — the old single-window poll burned the
+    // full probe window on every cold start.
+    assert.ok(Date.now() - t0 < 1_000, "connect-refused must not pay the poll window");
+  });
+
+  it("listening-but-not-healthy -> polls /health until healthy -> true", async () => {
+    const { port, server } = await loadingHttpServer(2);
+    try {
+      assert.equal(await realDeps.probe(`http://127.0.0.1:${port}`), true);
+    } finally {
+      server.close();
+    }
   });
 });
 
