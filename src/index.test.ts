@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
 import { getEngine, stopEngine, resetEngineSingleton, type EngineDeps, type EngineHandle } from "./engine.js";
 import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
@@ -753,6 +753,104 @@ describe("evaluate guard order (floor → secret → tier)", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("session mode override (composer pill, PR #10 review)", () => {
+  // sessionModes (set via setSessionMode) must be consulted by evaluate():
+  // the pill is the user's explicit declaration and wins over transcript
+  // detection in BOTH directions; a session without an override keeps the
+  // detection. The mode lands on the persisted decision row, and the
+  // tier-deny path pins it WITHOUT the engine — the owner's settings may run
+  // reviews on the local engine, and this seam must not spawn it.
+  const user = (text: string) => ({ type: "user", text });
+
+  async function evaluateWithMode(
+    sessionID: string,
+    transcript: unknown[],
+    modeOverride: "auto" | "read-only" | undefined,
+    file: string,
+  ): Promise<Evaluation> {
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => transcript,
+      },
+      generate: { text: async () => ({ text: "ALLOW: unused" }) },
+    };
+    const event: Evaluation = { sessionID, action: "shell", resources: ["sudo apt install x"], effect: "ask" };
+    await evaluate(
+      ctx,
+      event,
+      {
+        reviewerModel: undefined,
+        reviewScope: "all",
+        policy: defaultPolicy(),
+        allowInProjectEdits: true,
+        ...(modeOverride !== undefined ? { modeOverride } : {}),
+        file,
+      },
+      log,
+    );
+    return event;
+  }
+
+  it("the override wins over an auto-declaring transcript", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-override-"));
+    const file = path.join(dir, "decisions.jsonl");
+    try {
+      const event = await evaluateWithMode("s-override-ro", [user("fix the hero layout")], "read-only", file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "read-only");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the override lifts a read-only-declaring transcript back to auto", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-override-"));
+    const file = path.join(dir, "decisions.jsonl");
+    try {
+      const event = await evaluateWithMode("s-override-auto", [user("enter read-only mode and investigate")], "auto", file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "auto");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("without an override the transcript detection decides", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-override-"));
+    const file = path.join(dir, "decisions.jsonl");
+    try {
+      const event = await evaluateWithMode("s-override-detect", [user("enter read-only mode and investigate")], undefined, file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "read-only");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("saveSettingsRpc (PR #10 review residual)", () => {
+  // The RPC body must NOT swallow the disk write: saveSettings reports the
+  // failure (false), the body throws, the RPC response carries the error
+  // (res.ok false) — the GUI toasts "Save failed" instead of "Saved" over a
+  // value that vanishes at restart. The seam injects the failure (the file
+  // write itself has no seam).
+  it("throws when the disk write fails", () => {
+    assert.throws(() => saveSettingsRpc(DEFAULT_SETTINGS, { write: () => false }), /write failed/);
+  });
+  it("passes the settings through and stays silent on success", () => {
+    let seen: AutoModeSettings | undefined;
+    saveSettingsRpc(DEFAULT_SETTINGS, { write: (s) => { seen = s; return true; } });
+    assert.equal(seen, DEFAULT_SETTINGS);
   });
 });
 

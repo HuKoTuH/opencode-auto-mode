@@ -1,0 +1,7 @@
+id = "opencode-auto-mode"
+name = "Auto-mode"
+version = "0.6.0"
+contract = "1.15"
+entry = "init.ts"
+description = "Auto-mode reviewer settings: model, safety level, engine, guards"
+capabilities = ["server-rpc"]

@@ -1,0 +1,13 @@
+{
+  // The GUI half's own contract check (PR #10 review, item 7): extends the
+  // tsconfig @opencode/plugin ships with its gui-experimental contract, so
+  // `plugin`, `ui` and the ambient host types (task, ctx services — contract
+  // 1.23 declarations, generated from the host spec) resolve to the GENERATED
+  // contract types. The desktop host injects these at runtime; npm's
+  // @opencode/ui component exports are a different surface (no root entry),
+  // which is why no @opencode/ui devDep is added — the types ride on the
+  // existing @opencode/plugin dependency (>= 2.7.0). The root tsconfig stays
+  // server-only (src/, index.ts, training/).
+  "extends": "@opencode/plugin/gui-experimental/tsconfig.json",
+  "include": ["./**/*.ts", "./**/*.tsx"]
+}

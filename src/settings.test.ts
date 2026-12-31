@@ -217,7 +217,7 @@ describe("saveSettings persistence", () => {
     const file = fileURLToPath(new URL("../auto-mode-settings.json", import.meta.url));
     const previous = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
     try {
-      saveSettings({ ...DEFAULT_SETTINGS, reviewTimeoutMs: 12345 });
+      assert.equal(saveSettings({ ...DEFAULT_SETTINGS, reviewTimeoutMs: 12345 }), true);
       assert.ok(fs.existsSync(file), "settings file was not written");
       assert.equal(loadSettings().reviewTimeoutMs, 12345);
     } finally {

@@ -10,7 +10,16 @@ import { recordDecision } from "./state.js";
 import { appendDecision, type Verdict } from "./decisions.js";
 import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.js";
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
-import { BUILTIN_MODEL, loadSettingsDetailed, variantForMode, type AutoModeSettings, type SafetyLevel } from "./settings.js";
+import {
+  BUILTIN_MODEL,
+  loadSettings,
+  loadSettingsDetailed,
+  saveSettings,
+  variantForMode,
+  type AutoModeSettings,
+  type SafetyLevel,
+} from "./settings.js";
+import { AutoMode } from "./rpc.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import { getEngine, stopEngine, PLUGIN_ROOT, type EngineDeps, type EngineHandle } from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
@@ -91,9 +100,25 @@ export default Plugin.define({
     const policy = defaultPolicy({ ...options, trustOwnConfig: settings.trustOwnConfig });
     const allowInProjectEdits = settings.allowInProjectEdits ?? (options.allowInProjectEdits !== false);
 
+    // Per-session mode override (the GUI composer pill). An explicit
+    // setSessionMode wins over auto-detection until the user toggles again
+    // or the server restarts; a session without an override uses transcript
+    // detection exactly as before — the text-declaration patterns in
+    // transcript.ts keep working only while no override is set.
+    const sessionModes = new Map<string, "auto" | "read-only">();
+
+    // Detection cache for getSessionMode (PR #10 review, item 5): the TUI
+    // footer polls it every second and detection re-reads the whole session
+    // context each tick. A short TTL keeps the label fresh enough (a new user
+    // declaration surfaces within one TTL) while cutting the transcript reads
+    // ~3x. An override set via setSessionMode always wins above the cache, so
+    // a stale entry only delays the auto-declared label by at most the TTL.
+    const MODE_CACHE_TTL_MS = 3000;
+    const modeDetectionCache = new Map<string, { at: number; readOnly: boolean }>();
+
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
-        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits }, log);
+        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, modeOverride: sessionModes.get(event.sessionID) }, log);
       } catch (err) {
         log.logJSON("hook error", { error: String(err) });
         throw err;
@@ -116,6 +141,39 @@ export default Plugin.define({
       }
     });
 
+    // GUI bridge (gui/, the desktop window half): the settings page reads and
+    // writes the settings file, the mode pill flips the override above, both
+    // through Server.RpcAsync (the gui manifest declares `server-rpc`). The
+    // tests never call setup(), so this registration is inert there.
+    const rpcRegistration = await ctx.rpc.register(AutoMode, {
+      getSettings: async () => ({ settings: loadSettings() }),
+      saveSettings: async (input) => {
+        saveSettingsRpc((input as { settings: AutoModeSettings }).settings);
+        return {};
+      },
+      getSessionMode: async (input) => {
+        const { sessionId } = input as { sessionId: string };
+        const override = sessionModes.get(sessionId);
+        if (override !== undefined) return { mode: override };
+        // No override: the same detection the evaluate hook runs — a missing
+        // transcript list means "auto" — served from the TTL cache above
+        // (PR #10 review, item 5: the TUI footer polls every second).
+        const cached = modeDetectionCache.get(sessionId);
+        if (cached && Date.now() - cached.at < MODE_CACHE_TTL_MS) {
+          return { mode: cached.readOnly ? "read-only" : "auto" };
+        }
+        const messages = await messagesFor(ctx, sessionId, log);
+        const readOnly = messages ? detectReadOnlyMode(messages) : false;
+        modeDetectionCache.set(sessionId, { at: Date.now(), readOnly });
+        return { mode: readOnly ? "read-only" : "auto" };
+      },
+      setSessionMode: async (input) => {
+        const { sessionId, mode } = input as { sessionId: string; mode: string };
+        sessionModes.set(sessionId, mode === "read-only" ? "read-only" : "auto");
+        return {};
+      },
+    });
+
     // Warm start: load the model at plugin load so the first review is fast.
     // Fire-and-forget — setup does not block on the health poll, and a review
     // arriving mid-start awaits the SAME start (getEngine caches the promise).
@@ -125,6 +183,7 @@ export default Plugin.define({
     return () => {
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
+      void rpcRegistration.dispose();
       // The runtime stop of llama-server lives HERE and on the settings toggle
       // only: a plugin unload (shutdown, or a config-watcher reload) stops the
       // server, and the warm-start above brings a fresh one up on reload.
@@ -134,12 +193,36 @@ export default Plugin.define({
   },
 });
 
+/**
+ * The saveSettings RPC body, extracted for tests (PR #10 review residual):
+ * the disk write is VERIFIABLE — a failed write throws, the RPC response
+ * carries the error (res.ok false) and the GUI toasts "Save failed" instead
+ * of "Saved" over a value that vanishes at restart. Exported for tests (same
+ * seam style as evaluate/applyReviewVerdict).
+ */
+export interface SaveSettingsSeam {
+  /** The write: production `saveSettings` (boolean — false on a failed disk write); tests inject the failure. */
+  write: (settings: AutoModeSettings) => boolean;
+}
+
+export function saveSettingsRpc(settings: AutoModeSettings, seam?: SaveSettingsSeam): void {
+  const write = seam?.write ?? saveSettings;
+  if (!write(settings)) throw new Error("settings file write failed");
+}
+
 interface EvaluateDeps {
   reviewerModel: ReviewerModel | undefined;
   reviewScope: "all" | "prompts";
   policy: ReviewPolicy;
   allowInProjectEdits: boolean;
   readOnly?: boolean;
+  /**
+   * The per-session mode override (the GUI composer pill, set via
+   * setSessionMode). When set it WINS over transcript detection in both
+   * directions — the pill is the user's explicit declaration; detection is
+   * the fallback for sessions that never touched it (PR #10 review).
+   */
+  modeOverride?: "auto" | "read-only";
   /** Test seam: alternate decisions.jsonl for the rows this evaluation writes (same style as DecisionContext.file). */
   file?: string;
 }
@@ -167,8 +250,15 @@ export async function evaluate(
     );
   }
   const messages = await messagesFor(ctx, event.sessionID, log);
-  const readOnly = messages ? detectReadOnlyMode(messages) : false;
-  if (readOnly) log.log("session mode: read-only (user-declared)");
+  // PR #10 review: the composer pill's explicit override (sessionModes, set
+  // via setSessionMode) wins over transcript detection — in BOTH directions,
+  // including lifting read-only back to auto. Without an override the
+  // detection runs exactly as before.
+  const detected = messages ? detectReadOnlyMode(messages) : false;
+  const readOnly = deps.modeOverride !== undefined ? deps.modeOverride === "read-only" : detected;
+  if (readOnly) {
+    log.log(`session mode: read-only (${deps.modeOverride !== undefined ? "explicit override" : "user-declared"})`);
+  }
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
     readOnly,

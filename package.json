@@ -1,10 +1,10 @@
 {
   "name": "@mellena1/opencode-auto-mode",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "OpenCode v2 plugin that mimics Claude Code auto mode: a cheap LLM auto-approves/denies permission requests, falling back to the user when uncertain.",
   "type": "module",
   "license": "MIT",
-  "files": ["src"],
+  "files": ["src", "gui"],
   "exports": {
     ".": {
       "import": "./src/index.ts",
@@ -13,16 +13,18 @@
     "./tui": {
       "import": "./src/tui.tsx",
       "types": "./src/tui.tsx"
-    }
+    },
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p gui/tsconfig.json",
     "test": "bun test"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.0.14"
+    "@opencode/plugin": "^2.7.0"
   },
   "peerDependencies": {
+    "@opencode/ui": "*",
     "@opentui/core": ">=0.5.10",
     "@opentui/solid": ">=0.5.10",
     "solid-js": ">=1.9.0"
