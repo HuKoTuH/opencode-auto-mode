@@ -45,6 +45,19 @@ describe("detectReadOnlyMode", () => {
     assert.equal(detectReadOnlyMode([user("read-only"), user("any further result?")]), true);
   });
 
+  it("is lifted by the owner's own Russian lift words", () => {
+    for (const lift of ["продолжай", "давай", "ок", "разрешаю", "применяй", "делай", "действуй"]) {
+      assert.equal(detectReadOnlyMode([user("только чтение"), user(lift)]), false, lift);
+    }
+    // Punctuation around the word does not hide it.
+    assert.equal(detectReadOnlyMode([user("только чтение"), user("ок, начинай")]), false);
+  });
+
+  it("«ок» is token-bounded — a word CONTAINING it does not lift the mode", () => {
+    assert.equal(detectReadOnlyMode([user("только чтение"), user("посмотри, что за окном")]), true);
+    assert.equal(detectReadOnlyMode([user("read-only"), user("покорный ответ, но прав не даю")]), true);
+  });
+
   it("returns false for an empty message list", () => {
     assert.equal(detectReadOnlyMode([]), false);
   });

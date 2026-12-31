@@ -95,6 +95,12 @@ the next restart; the menu says so.
   retry delay, context timeout.
 - **Backstop**: max consecutive / total denials before escalating to you.
 - **Scope**: review every permission or only `ask` ones; allow in-project edits.
+- **Trust own config** (`trustOwnConfig`, default **off**) — counts the
+  plugin's own directory (`auto-mode-settings.json`, `engine/`) as part of
+  the editable trusted boundary, so editing them is not "outside the project".
+  LOCAL-ONLY: the shipped default stays `false` and the repo never enables
+  it — turn it on in your own git-ignored settings file when the session's
+  project directory is a different repo. Not in the menu; edit the file.
 - **Secret protection** (Yes/No, default **on**) — hard block on reading or
   writing sensitive paths (`.env`, SSH keys, `*.pem`, credential files). Turn
   it off for tasks that legitimately need credentials; the policy still
@@ -220,7 +226,10 @@ and [pi-auto-reviewer](https://github.com/vinzenzu/pi-auto-reviewer):
   `whoami`, `pwd`, `npm list`, plus `read` / `glob` / `grep` / `websearch`
   actions, etc. `edit` / `write` inside the project directory is also
   auto-allowed (reviewable via version control); edits outside it, or when
-  the project directory is unknown, go to review.
+  the project directory is unknown, go to review. Two owner-blessed shapes
+  never reach the LLM either: **subagent launches** (`task` / `subagent` —
+  the orchestrator's brief is the authorization) and **built-in skill loads**
+  (a skill the app ships, recognised by its `skill://` location).
 
 - **Tier 2 (auto-deny, instant)**: catastrophic commands — `rm -rf /`,
   `sudo`, `chmod 777`, `dd`, `mkfs`, `shutdown`, `reboot`, fork bombs, etc.
@@ -236,8 +245,9 @@ and [pi-auto-reviewer](https://github.com/vinzenzu/pi-auto-reviewer):
   recent user messages plus prior tool calls (assistant prose and tool
   outputs are stripped so injections can't talk it into a bad call) and
   applies conservative intent rules: related to your goal is not the same as
-  authorized. Subagent delegations (`task` / `subagent`) are always reviewed,
-  since the orchestrator's instruction is not your authorization.
+  authorized. So is an **installed skill load** — a skill file you put under
+  your config dir, `~/.claude/skills` or the project carries instructions the
+  reviewer has not seen, so it is weighed like anything else.
 
 By default tier 3 reviews **every** evaluation that reaches it, including
 actions OpenCode's rules would silently allow. Explicit `deny` rules are

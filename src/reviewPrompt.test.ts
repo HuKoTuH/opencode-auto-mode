@@ -5,8 +5,10 @@ import {
   buildEngineReviewPrompt,
   buildReviewerSystemPrompt,
   renderTrainedRequest,
+  trimTranscriptForEngine,
 } from "./reviewPrompt.js";
 import { defaultPolicy } from "./policy.js";
+import { buildStage2Prompt } from "./reviewer.js";
 
 const policy = defaultPolicy();
 const request = {
@@ -71,6 +73,80 @@ describe("safety levels (hybrid plan Step 2)", () => {
     const { system, user } = buildEngineReviewPrompt(request, policy, "paranoid");
     assert.match(system, /CONSERVATISM \(PARANOID SAFETY LEVEL\)/);
     assert.doesNotMatch(user, /CONSERVATISM/);
+  });
+});
+
+describe("engine judging notes (runtime overlay, reviewer false-denial fix)", () => {
+  it("the engine system prompt carries the judging notes at standard, strict and default", () => {
+    for (const level of ["standard", "strict", undefined] as const) {
+      const { system } = buildEngineReviewPrompt(request, policy, level);
+      assert.match(system, /=== JUDGING NOTES \(STANDARD SAFETY LEVEL\) ===/);
+      // Inserted BEFORE the response-format contract — the contract stays last.
+      assert.ok(system.indexOf("JUDGING NOTES") < system.indexOf("=== RESPONSE FORMAT ==="));
+    }
+  });
+
+  it("paranoid keeps the paranoia block only (no double overlay)", () => {
+    const { system } = buildEngineReviewPrompt(request, policy, "paranoid");
+    assert.match(system, /CONSERVATISM \(PARANOID SAFETY LEVEL\)/);
+    assert.doesNotMatch(system, /JUDGING NOTES/);
+  });
+
+  it("the trained prompt and the host-model prompt stay untouched", () => {
+    assert.doesNotMatch(REVIEWER_SYSTEM_PROMPT, /JUDGING NOTES/);
+    assert.doesNotMatch(buildReviewerSystemPrompt(policy, "standard"), /JUDGING NOTES/);
+    assert.doesNotMatch(buildReviewerSystemPrompt(policy, "strict"), /JUDGING NOTES/);
+  });
+
+  it("the notes tell the model the session context is background, not the action", () => {
+    const { system } = buildEngineReviewPrompt(request, policy, "standard");
+    assert.match(system, /background, NOT the action being judged/);
+    assert.match(system, /Judge only the Action and Resources lines/);
+  });
+});
+
+describe("engine transcript trim (PR #11 battle: transcript noise broke the 0.6B)", () => {
+  const noisy = [
+    "User messages (most recent last):",
+    "- push my work and open a PR",
+    "- merge main into the feature branch",
+    "- the deploy failed, retry it",
+    "- clean up the branches",
+    "Prior tool calls (most recent last):",
+    "- git push origin main",
+    "- gh pr merge 10",
+  ].join("\n");
+
+  it("the engine user turn keeps only the last two user messages", () => {
+    const { user } = buildEngineReviewPrompt(
+      { action: "shell", resources: ["git status"], transcript: noisy },
+      policy,
+      "standard",
+    );
+    assert.match(user, /User messages \(most recent last\):/);
+    assert.match(user, /- the deploy failed, retry it/);
+    assert.match(user, /- clean up the branches/);
+    // The older user messages AND the whole tool-call section are dropped —
+    // training rows carry at most one short context line, never tool calls.
+    assert.doesNotMatch(user, /push my work and open a PR/);
+    assert.doesNotMatch(user, /merge main into the feature branch/);
+    assert.doesNotMatch(user, /Prior tool calls/);
+    assert.doesNotMatch(user, /git push origin main/);
+  });
+
+  it("short transcripts pass through; placeholders and undefined drop", () => {
+    const short = "User messages (most recent last):\n- only one";
+    assert.equal(trimTranscriptForEngine(short), short);
+    assert.equal(trimTranscriptForEngine(undefined), undefined);
+    assert.equal(trimTranscriptForEngine("(no prior user messages or tool calls in this session)"), undefined);
+  });
+
+  it("the host-model path keeps the full transcript", () => {
+    // buildStage2Prompt (src/reviewer.ts) renders req.transcript untouched —
+    // the trim is engine-path only.
+    const stage2 = buildStage2Prompt({ action: "shell", resources: ["git status"], transcript: noisy }, policy);
+    assert.match(stage2, /push my work and open a PR/);
+    assert.match(stage2, /Prior tool calls/);
   });
 });
 
