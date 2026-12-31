@@ -86,6 +86,11 @@ function fakeDeps(files: Record<string, string>, overrides: Partial<EngineDeps> 
     spawn: () => ({ kill: () => {} }),
     // No server on the port by default: startEngine takes the spawn path.
     probe: async () => false,
+    // In-memory lock: absent by default (pins override to drive it).
+    readLock: () => undefined,
+    writeLock: () => {},
+    removeLock: () => {},
+    pidAlive: () => true,
     health: async () => {},
     ...overrides,
   };
@@ -151,7 +156,8 @@ describe("ensureModel", () => {
 
 import * as net from "node:net";
 import * as http from "node:http";
-import { startEngine, getEngine, stopEngine, resetEngineSingleton, realDeps, type EngineHandle } from "./engine.js";
+import * as os from "node:os";
+import { startEngine, getEngine, stopEngine, resetEngineSingleton, realDeps, ENGINE_LOCK_FILE, type EngineHandle, type EngineLock } from "./engine.js";
 
 function engineSettings(overrides: Partial<AutoModeSettings> = {}): AutoModeSettings {
   return {
@@ -440,6 +446,115 @@ describe("realDeps.probe (TCP connect + health poll)", () => {
     } finally {
       server.close();
     }
+  });
+});
+
+/** In-memory engine lock for pins — the seam keeps them off the real tmpdir. */
+function memoryLock(initial?: EngineLock): {
+  read(): EngineLock | undefined;
+  write(l: EngineLock): void;
+  remove(): void;
+} {
+  let lock = initial;
+  return {
+    read: () => lock,
+    write: (l: EngineLock) => { lock = l; },
+    remove: () => { lock = undefined; },
+  };
+}
+
+describe("startEngine cross-realm lock", () => {
+  it("collapses a 4-load burst onto ONE spawn — loads 2-4 see the live lock and wait for health", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let spawns = 0;
+    let kills = 0;
+    const lock = memoryLock();
+    const deps = fakeDeps({ "M\\m.gguf": "" }, {
+      // llama-server binds only AFTER the model loads: every realm sees a
+      // refused connect during the burst — the lock is the signal.
+      probe: async () => false,
+      readLock: lock.read,
+      writeLock: lock.write,
+      removeLock: lock.remove,
+      pidAlive: () => true, // the sibling realm is alive
+      spawn: () => {
+        spawns++;
+        return { kill: () => { kills++; } };
+      },
+    });
+    const handles: EngineHandle[] = [];
+    for (let load = 0; load < 4; load++) {
+      handles.push(await startEngine(settings, () => {}, deps));
+    }
+    assert.equal(spawns, 1);
+    // Loads 2-4 waited on the sibling's health and reused — their stops are
+    // no-ops; the spawner owns the kill (and the lock removal).
+    handles[1].stop();
+    handles[2].stop();
+    handles[3].stop();
+    assert.equal(kills, 0);
+    handles[0].stop();
+    assert.equal(kills, 1);
+  });
+
+  it("stale lock (dead pid or old ts) -> take over and spawn (no deadlock)", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let spawns = 0;
+    const countSpawn = () => { spawns++; return { kill: () => {} }; };
+
+    // Dead pid: the lock is someone else's grave — take over.
+    const deadDeps = fakeDeps({ "M\\m.gguf": "" }, {
+      readLock: () => ({ pid: 424242, ts: Date.now() }),
+      pidAlive: () => false,
+      spawn: countSpawn,
+    });
+    await startEngine(settings, () => {}, deadDeps);
+    assert.equal(spawns, 1);
+
+    // Old ts (pid alive, lock stale): take over as well.
+    spawns = 0;
+    const staleDeps = fakeDeps({ "M\\m.gguf": "" }, {
+      readLock: () => ({ pid: process.pid, ts: Date.now() - 120_000 }),
+      pidAlive: () => true,
+      spawn: countSpawn,
+    });
+    await startEngine(settings, () => {}, staleDeps);
+    assert.equal(spawns, 1);
+  });
+
+  it("a failed start removes the lock — the retry re-spawns", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let spawns = 0;
+    let healthCalls = 0;
+    const lock = memoryLock();
+    const deps = fakeDeps({ "M\\m.gguf": "" }, {
+      readLock: lock.read,
+      writeLock: lock.write,
+      removeLock: lock.remove,
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+      health: async () => {
+        healthCalls++;
+        if (healthCalls === 1) throw new Error("never healthy");
+      },
+    });
+    await assert.rejects(() => startEngine(settings, () => {}, deps));
+    // The failed start removed the lock...
+    assert.equal(lock.read(), undefined);
+    // ...so a retry re-spawns (the second health call succeeds).
+    const handle = await startEngine(settings, () => {}, deps);
+    assert.ok(handle);
+    assert.equal(spawns, 2);
+    handle.stop();
+  });
+});
+
+describe("engine lock file location", () => {
+  it("lives under the OS temp dir, next to decisions.jsonl / events.log", () => {
+    assert.equal(path.dirname(ENGINE_LOCK_FILE), path.join(os.tmpdir(), "opencode-auto-mode"));
+    assert.equal(path.basename(ENGINE_LOCK_FILE), "engine.lock");
   });
 });
 

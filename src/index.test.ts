@@ -805,6 +805,11 @@ describe("warmStartEngine (engine lifecycle)", () => {
       health: async () => {},
       // No server on the port by default: the warm start spawns.
       probe: async () => false,
+      // In-memory lock: absent by default (the warm start takes it).
+      readLock: () => undefined,
+      writeLock: () => {},
+      removeLock: () => {},
+      pidAlive: () => true,
       log: () => {},
       ...overrides,
     };
