@@ -29,7 +29,7 @@ type VariantMode = "inherit" | "low" | "off" | "custom";
 type ReviewScope = "all" | "prompts";
 type EngineBackend = "cpu" | "cuda" | "vulkan";
 type SafetyLevel = "standard" | "strict" | "paranoid";
-type SessionMode = "auto" | "read-only";
+type SessionMode = "auto" | "read-only" | "all-edits" | "full-access";
 
 type EngineModelChoice =
   | { kind: "preset"; presetId: string }
@@ -150,10 +150,53 @@ const SEARCH_ENTRIES = [
 /** Refetch a session's mode at most this often from the pill's show(). */
 const MODE_REFRESH_MS = 15_000;
 
-/** Russian display label for a session mode value (the RPC "auto" | "read-only"). */
+/** Russian display label for a session mode value (the RPC SessionMode). */
 function modeLabel(mode: SessionMode): string {
-  return mode === "read-only" ? "только чтение" : "авто";
+  switch (mode) {
+    case "read-only":
+      return "только чтение";
+    case "all-edits":
+      return "все правки";
+    case "full-access":
+      return "полный доступ";
+    default:
+      return "авто";
+  }
 }
+
+/** Per-mode capsule icon/tone + the row explanation (the TUI mirrors these
+ * in MODE_DESCRIPTIONS; the window half stays self-contained, like the
+ * settings mirror). The row `detail` carries the explanation — always
+ * visible, no hover needed. */
+const MODE_META: Record<SessionMode, { label: string; icon: IconName; tone: Tone; detail: string }> = {
+  "read-only": {
+    label: "Только чтение",
+    icon: "eye-off",
+    tone: "warning",
+    detail: "запись закрыта — правки отклоняются",
+  },
+  auto: {
+    label: "Авто",
+    icon: "circle-check",
+    tone: "success",
+    detail: "ревьюер 0.6B решает каждый запрос",
+  },
+  "all-edits": {
+    label: "Все правки",
+    icon: "edit",
+    tone: "accent",
+    detail: "правки разрешены везде; остальное решает ревьюер",
+  },
+  "full-access": {
+    label: "Полный доступ",
+    icon: "globe",
+    tone: "accent",
+    detail: "гейт выключен — всё проходит без ревьюера",
+  },
+};
+
+/** The four modes in menu order (detection only produces the first two). */
+const MODE_ORDER: SessionMode[] = ["read-only", "auto", "all-edits", "full-access"];
 
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server");
@@ -165,7 +208,7 @@ export default plugin.defineWindow((ctx) => {
   const settingsChanged = ctx.CreateSignal();
   type SettingsState =
     | { tag: "loading" }
-    | { tag: "offline" }
+    | { tag: "offline"; error: string }
     | { tag: "ready"; settings: AutoModeSettings };
   let settingsState: SettingsState = { tag: "loading" };
   let settingsAttempt = 0;
@@ -211,27 +254,42 @@ export default plugin.defineWindow((ctx) => {
     ed.engineContextSize.SetText(String(s.engineContextSize));
   }
 
+  /**
+   * Load the settings through the RPC bridge. The old code gated on
+   * Server.IsLive() and gave up on the first failure — a window whose Server
+   * service had not connected yet (or one failed RPC) stayed "offline"
+   * forever. Now every attempt goes to the RPC regardless of IsLive(), with
+   * a short backoff, and the final offline state carries the last error so
+   * the page explains itself. Server.Connected still re-fetches when the
+   * connection comes up.
+   */
   function fetchSettings(): void {
     const attempt = ++settingsAttempt;
-    if (!Server.IsLive()) {
-      settingsState = { tag: "offline" };
-      settingsChanged.Fire();
-      return;
-    }
     settingsState = { tag: "loading" };
     settingsChanged.Fire();
     task.spawn(async () => {
-      const res = await Server.RpcAsync("opencode-auto-mode", "getSettings", {});
-      if (settingsAttempt !== attempt) return; // a newer load won
-      if (res.ok && res.json?.settings) {
-        const settings = res.json.settings as AutoModeSettings;
-        settingsState = { tag: "ready", settings };
-        syncEditors(settings);
-        settingsChanged.Fire();
-      } else {
-        settingsState = { tag: "offline" };
-        settingsChanged.Fire();
+      let lastError = "no answer from the server";
+      for (let i = 0; i < 6; i++) {
+        if (settingsAttempt !== attempt) return; // a newer load won
+        try {
+          const res = await Server.RpcAsync("opencode-auto-mode", "getSettings", {});
+          if (settingsAttempt !== attempt) return;
+          if (res.ok && res.json?.settings) {
+            const settings = res.json.settings as AutoModeSettings;
+            settingsState = { tag: "ready", settings };
+            syncEditors(settings);
+            settingsChanged.Fire();
+            return;
+          }
+          lastError = res.error ?? `HTTP ${res.status}`;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+        }
+        await task.wait(i === 0 ? 0.5 : 1.5 * i); // back off: 0.5s, 1.5s, 3s, 4.5s, 6s
       }
+      if (settingsAttempt !== attempt) return;
+      settingsState = { tag: "offline", error: lastError };
+      settingsChanged.Fire();
     });
   }
 
@@ -291,7 +349,10 @@ export default plugin.defineWindow((ctx) => {
         modeFetchedAt.set(sessionId, Date.now());
         if ((modeTokens.get(sessionId) ?? 0) !== token) return; // a newer toggle won
         if (!res.ok) return;
-        const mode: SessionMode = res.json?.mode === "read-only" ? "read-only" : "auto";
+        const raw = res.json?.mode;
+        const mode: SessionMode = (["auto", "read-only", "all-edits", "full-access"] as string[]).includes(raw)
+          ? (raw as SessionMode)
+          : "auto";
         if (modeCache.get(sessionId) !== mode) {
           modeCache.set(sessionId, mode);
           modesChanged.Fire();
@@ -383,30 +444,26 @@ export default plugin.defineWindow((ctx) => {
       // also picks up mode flips made in the TUI within MODE_REFRESH_MS.
       fetchMode(props.sessionId);
       const mode = modeCache.get(props.sessionId) ?? "auto";
-      const readOnly = mode === "read-only";
+      const meta = MODE_META[mode];
       return {
         label: modeLabel(mode),
-        icon: readOnly ? "eye-off" : "circle-check",
-        tone: readOnly ? "warning" : "success",
+        icon: meta.icon,
+        tone: meta.tone,
         title: `Авто-режим: ${modeLabel(mode)}`,
-        rows: [
-          {
-            id: "read-only",
-            label: "Только чтение",
-            icon: "eye-off",
-            tone: "warning",
-            detail: readOnly ? "текущий" : undefined,
-            run: () => setMode(props.sessionId, "read-only"),
-          },
-          {
-            id: "auto",
-            label: "Авто",
-            icon: "circle-check",
-            tone: "success",
-            detail: readOnly ? undefined : "текущий",
-            run: () => setMode(props.sessionId, "auto"),
-          },
-        ],
+        rows: MODE_ORDER.map((m) => {
+          const row = MODE_META[m];
+          return {
+            id: m,
+            label: row.label,
+            icon: row.icon,
+            tone: row.tone,
+            // The explanation rides in the host's muted row text (`detail`):
+            // every mode explains itself, no hover needed. The capsule above
+            // the menu already marks the current mode.
+            detail: row.detail,
+            run: () => setMode(props.sessionId, m),
+          };
+        }),
       };
     },
   });
@@ -428,7 +485,10 @@ export default plugin.defineWindow((ctx) => {
           return ui.text("Загрузка настроек…", { color: "text-weak" });
         }
         if (settingsState.tag === "offline") {
-          return ui.text("Сервер не в сети — настройки загрузятся, когда сервер заработает.", { color: "text-weak" });
+          return ui.text(
+            `Сервер не в сети: ${settingsState.error}. Настройки загрузятся, когда сервер заработает.`,
+            { color: "text-weak" },
+          );
         }
         const s = settingsState.settings;
 

@@ -19,7 +19,7 @@ import {
   type AutoModeSettings,
   type SafetyLevel,
 } from "./settings.js";
-import { AutoMode } from "./rpc.js";
+import { AutoMode, SESSION_MODES, type SessionMode } from "./rpc.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import { getEngine, stopEngine, PLUGIN_ROOT, type EngineDeps, type EngineHandle } from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
@@ -105,7 +105,7 @@ export default Plugin.define({
     // or the server restarts; a session without an override uses transcript
     // detection exactly as before — the text-declaration patterns in
     // transcript.ts keep working only while no override is set.
-    const sessionModes = new Map<string, "auto" | "read-only">();
+    const sessionModes = new Map<string, SessionMode>();
 
     // Detection cache for getSessionMode (PR #10 review, item 5): the TUI
     // footer polls it every second and detection re-reads the whole session
@@ -169,7 +169,10 @@ export default Plugin.define({
       },
       setSessionMode: async (input) => {
         const { sessionId, mode } = input as { sessionId: string; mode: string };
-        sessionModes.set(sessionId, mode === "read-only" ? "read-only" : "auto");
+        if (!(SESSION_MODES as readonly string[]).includes(mode)) {
+          throw new Error(`unknown session mode: ${mode}`);
+        }
+        sessionModes.set(sessionId, mode as SessionMode);
         return {};
       },
     });
@@ -217,12 +220,14 @@ interface EvaluateDeps {
   allowInProjectEdits: boolean;
   readOnly?: boolean;
   /**
-   * The per-session mode override (the GUI composer pill, set via
-   * setSessionMode). When set it WINS over transcript detection in both
-   * directions — the pill is the user's explicit declaration; detection is
-   * the fallback for sessions that never touched it (PR #10 review).
+   * The per-session mode override (the GUI composer pill, the TUI toggle,
+   * set via setSessionMode). When set it WINS over transcript detection —
+   * the pill is the user's explicit declaration; detection is the fallback
+   * for sessions that never touched it (PR #10 review). Detection only
+   * produces "auto" | "read-only"; "all-edits" and "full-access" are
+   * explicit choices and never detected.
    */
-  modeOverride?: "auto" | "read-only";
+  modeOverride?: SessionMode;
   /** Test seam: alternate decisions.jsonl for the rows this evaluation writes (same style as DecisionContext.file). */
   file?: string;
 }
@@ -239,6 +244,15 @@ export async function evaluate(
   deps: EvaluateDeps,
   log: ReturnType<typeof createLogger>,
 ): Promise<void> {
+  // full-access: the gate is off — every permission allows without the
+  // reviewer, floor included. The override is the whole story: no session
+  // lookup, no transcript, no classification.
+  if (deps.modeOverride === "full-access") {
+    log.log("session mode: full-access (explicit override) — gate off");
+    event.effect = "allow";
+    event.message = "full-access mode: gate off";
+    return;
+  }
   const info = await sessionInfoFor(ctx, event.sessionID, log);
   const projectDir = info.dir;
   const reviewerModel = deps.reviewerModel ?? info.model;
@@ -253,11 +267,16 @@ export async function evaluate(
   // PR #10 review: the composer pill's explicit override (sessionModes, set
   // via setSessionMode) wins over transcript detection — in BOTH directions,
   // including lifting read-only back to auto. Without an override the
-  // detection runs exactly as before.
+  // detection runs exactly as before. Detection only produces "auto" or
+  // "read-only"; "all-edits" and "full-access" arrive via the override only.
   const detected = messages ? detectReadOnlyMode(messages) : false;
-  const readOnly = deps.modeOverride !== undefined ? deps.modeOverride === "read-only" : detected;
+  const mode: SessionMode =
+    deps.modeOverride !== undefined ? deps.modeOverride : detected ? "read-only" : "auto";
+  const readOnly = mode === "read-only";
   if (readOnly) {
     log.log(`session mode: read-only (${deps.modeOverride !== undefined ? "explicit override" : "user-declared"})`);
+  } else if (mode === "all-edits") {
+    log.log("session mode: all-edits (explicit override) — edits allowed anywhere");
   }
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
@@ -293,7 +312,7 @@ export async function evaluate(
   // The context the deterministic rows carry (Step 4): who decided, the
   // session mode, the project dir — plus the test seam's log file when set.
   const guardBase = {
-    mode: readOnly ? "read-only" : "auto",
+    mode,
     projectDir,
     ...(deps.file !== undefined ? { file: deps.file } : {}),
   };
@@ -328,6 +347,18 @@ export async function evaluate(
       });
       return;
     }
+  }
+
+  // all-edits: the owner lifted the trusted boundary for edits — edit/write
+  // allow ANYWHERE (in- or out-of-project), no reviewer, no tier. Everything
+  // else keeps the full flow below. The floor and the secret guard above ran
+  // first, so the dangerous edits still deny ("опасное всё ещё DENY": a
+  // catastrophic target or a secret path blocks even here).
+  if (mode === "all-edits" && (event.action === "edit" || event.action === "write")) {
+    log.log(`all-edits: ${event.action} allowed anywhere without review`);
+    event.effect = "allow";
+    event.message = "all-edits mode: edits allowed anywhere";
+    return;
   }
 
   if (classification.tier === "auto-deny") {
@@ -518,7 +549,7 @@ async function reviewWithLLM(
       if (!result) {
         return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, {
           reviewer: engineReviewerLabel(),
-          mode: deps.readOnly ? "read-only" : "auto",
+          mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
           projectDir,
           ...(deps.file !== undefined ? { file: deps.file } : {}),
         });
@@ -531,7 +562,7 @@ async function reviewWithLLM(
       });
       applyReviewVerdict(event, reviewID, verdict, log, {
         reviewer: engineReviewerLabel(),
-        mode: deps.readOnly ? "read-only" : "auto",
+        mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
         projectDir,
       });
       return;
@@ -541,7 +572,7 @@ async function reviewWithLLM(
   // Host-model path: two-stage user-only flow, unchanged.
   const hostContext: DecisionContext = {
     reviewer: hostReviewerLabel(deps.reviewerModel),
-    mode: deps.readOnly ? "read-only" : "auto",
+    mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
     projectDir,
     ...(deps.file !== undefined ? { file: deps.file } : {}),
   };

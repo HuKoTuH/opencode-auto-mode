@@ -4,7 +4,7 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { Context } from "@opencode/plugin/tui/context";
 import type { ResolvedTheme } from "@opencode/theme/tui";
 import { readDecisions } from "./state.js";
-import { AutoMode } from "./rpc.js";
+import { AutoMode, SESSION_MODES, type SessionMode } from "./rpc.js";
 import { loadSettings, saveSettings, ENGINE_PRESETS, type AutoModeSettings, type VariantMode, type ReviewScope, type EngineBackend, type SafetyLevel } from "./settings.js";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -31,10 +31,29 @@ function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max - 1) + "…" : value;
 }
 
-/** Russian display label for a session mode value (the RPC "auto" | "read-only"). */
-function modeLabel(mode: "auto" | "read-only"): string {
-  return mode === "read-only" ? "только чтение" : "авто";
+/** Russian display label for a session mode value (the RPC SessionMode). */
+function modeLabel(mode: SessionMode): string {
+  switch (mode) {
+    case "read-only":
+      return "только чтение";
+    case "all-edits":
+      return "все правки";
+    case "full-access":
+      return "полный доступ";
+    default:
+      return "авто";
+  }
 }
+
+/** One-line Russian explanation per mode — the TUI select descriptions and
+ * the footer tooltip. The GUI pill mirrors these (its own copy: the window
+ * half stays self-contained, like the settings mirror). */
+const MODE_DESCRIPTIONS: Record<SessionMode, string> = {
+  "read-only": "запись закрыта — правки отклоняются",
+  auto: "ревьюер 0.6B решает каждый запрос",
+  "all-edits": "правки разрешены везде; остальное решает ревьюер",
+  "full-access": "гейт выключен — всё проходит без ревьюера",
+};
 
 // `ctx.data.session.list()` is unreliable across betas: on 0.0.0-beta-17823
 // the host's session store memo never invalidates, so iterating sessions to
@@ -337,7 +356,7 @@ export default Plugin.define({
     // mode indicator (prompt.footer.status slot) and the toggle both go
     // through the server part's RPC: the per-session override the GUI pill
     // sets, or transcript detection when no override exists.
-    const [modeInfo, setModeInfo] = createSignal<{ sessionID: string; mode: "auto" | "read-only" } | undefined>();
+    const [modeInfo, setModeInfo] = createSignal<{ sessionID: string; mode: SessionMode } | undefined>();
 
     const currentSessionID = (): string | undefined => {
       try {
@@ -358,7 +377,10 @@ export default Plugin.define({
         const res = (await ctx.client.rpc(AutoMode).getSessionMode({ sessionId: sessionID })) as
           | { mode?: string }
           | undefined;
-        const mode = res?.mode === "read-only" ? "read-only" : "auto";
+        const raw = res?.mode;
+        const mode: SessionMode = (SESSION_MODES as readonly string[]).includes(raw ?? "")
+          ? (raw as SessionMode)
+          : "auto";
         // Keep the previous object when nothing changed — the poll ticks
         // every second and a new reference would re-render the footer.
         setModeInfo((prev) => (prev && prev.sessionID === sessionID && prev.mode === mode ? prev : { sessionID, mode }));
@@ -382,8 +404,8 @@ export default Plugin.define({
         },
         {
           id: "auto-mode.toggleMode",
-          title: "Авто-режим: переключить режим",
-          description: "Переключает текущую сессию между авто и только чтение",
+          title: "Авто-режим: выбрать режим",
+          description: "Режим текущей сессии: только чтение, авто, все правки или полный доступ",
           group: "Авто-режим",
           palette: true,
           run: async () => {
@@ -392,7 +414,7 @@ export default Plugin.define({
               ctx.ui.toast.show({
                 variant: "warning",
                 title: "Авто-режим",
-                message: "Откройте сессию, чтобы переключить её режим",
+                message: "Откройте сессию, чтобы выбрать её режим",
                 duration: 4000,
               });
               return;
@@ -401,8 +423,21 @@ export default Plugin.define({
             // warn instead of throwing into the keymap dispatch.
             try {
               const client = ctx.client.rpc(AutoMode);
-              const current = (await client.getSessionMode({ sessionId: sessionID })) as { mode?: string } | undefined;
-              const mode = current?.mode === "read-only" ? "auto" : "read-only";
+              const current = (await client.getSessionMode({ sessionId: sessionID })) as
+                | { mode?: string }
+                | undefined;
+              const cur = current?.mode;
+              const modeOptions: { title: string; value: SessionMode; description: string }[] = [
+                { title: "Только чтение", value: "read-only", description: MODE_DESCRIPTIONS["read-only"] },
+                { title: "Авто", value: "auto", description: MODE_DESCRIPTIONS.auto },
+                { title: "Все правки", value: "all-edits", description: MODE_DESCRIPTIONS["all-edits"] },
+                { title: "Полный доступ", value: "full-access", description: MODE_DESCRIPTIONS["full-access"] },
+              ];
+              const options = modeOptions.map((opt) =>
+                opt.value === cur ? { ...opt, title: `${opt.title} · текущий` } : opt,
+              );
+              const mode = await ctx.ui.dialog.select<SessionMode>({ title: "Режим сессии", options });
+              if (!mode) return;
               await client.setSessionMode({ sessionId: sessionID, mode });
               setModeInfo({ sessionID, mode });
               ctx.ui.toast.show({
@@ -415,7 +450,7 @@ export default Plugin.define({
               ctx.ui.toast.show({
                 variant: "warning",
                 title: "Авто-режим",
-                message: `Не удалось переключить режим: ${err instanceof Error ? err.message : String(err)}`,
+                message: `Не удалось выбрать режим: ${err instanceof Error ? err.message : String(err)}`,
                 duration: 4000,
               });
             }

@@ -12,6 +12,7 @@ import { classify } from "./tiers.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import { parseDecision, stage1FromVerdict, type PermissionRequest } from "./reviewer.js";
 import { defaultPolicy } from "./policy.js";
+import { type SessionMode } from "./rpc.js";
 
 const log = { log: () => {}, logJSON: () => {} };
 
@@ -768,7 +769,7 @@ describe("session mode override (composer pill, PR #10 review)", () => {
   async function evaluateWithMode(
     sessionID: string,
     transcript: unknown[],
-    modeOverride: "auto" | "read-only" | undefined,
+    modeOverride: SessionMode | undefined,
     file: string,
   ): Promise<Evaluation> {
     const ctx = {
@@ -834,6 +835,122 @@ describe("session mode override (composer pill, PR #10 review)", () => {
       assert.equal(entry.mode, "read-only");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("four session modes (all-edits, full-access)", () => {
+  // "all-edits" lifts the trusted boundary for edits — edit/write allow
+  // anywhere without the reviewer — while the catastrophic floor and the
+  // secret guard keep denying the dangerous ones ("опасное всё ещё DENY").
+  // "full-access" turns the gate off entirely: every permission allows,
+  // floor and secret guard included. Both are explicit overrides — the
+  // transcript detection only produces "auto" | "read-only". The seam pins
+  // WITHOUT the engine (the owner's settings may run reviews on it).
+  async function evaluateEvent(
+    sessionID: string,
+    action: string,
+    resources: string[],
+    modeOverride: SessionMode,
+    file: string,
+  ): Promise<{ event: Evaluation; generateCalls: number }> {
+    let generateCalls = 0;
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => [] as unknown[],
+      },
+      generate: {
+        text: async () => {
+          generateCalls += 1;
+          return { text: "ALLOW: unused" };
+        },
+      },
+    };
+    const event: Evaluation = { sessionID, action, resources, effect: "ask" };
+    await evaluate(
+      ctx,
+      event,
+      {
+        reviewerModel: undefined,
+        reviewScope: "all",
+        policy: defaultPolicy(),
+        allowInProjectEdits: true,
+        modeOverride,
+        file,
+      },
+      log,
+    );
+    return { event, generateCalls };
+  }
+
+  const tmpDecisionFile = (): [string, () => void] => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-modes-"));
+    return [path.join(dir, "decisions.jsonl"), () => fs.rmSync(dir, { recursive: true, force: true })];
+  };
+
+  it("full-access allows even a tier auto-deny, without the reviewer", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      const { event, generateCalls } = await evaluateEvent("s-fa-sudo", "shell", ["sudo apt install x"], "full-access", file);
+      assert.equal(event.effect, "allow");
+      assert.equal(event.message, "full-access mode: gate off");
+      assert.equal(generateCalls, 0);
+      assert.deepEqual(readDecisionLog(file), []);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("full-access skips the secret guard too", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      const { event } = await evaluateEvent("s-fa-secret", "edit", [".env.production"], "full-access", file);
+      assert.equal(event.effect, "allow");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("all-edits allows an out-of-project edit without the reviewer", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      // /home/... is outside /repo but NOT a system tree, so the floor stays
+      // quiet and the all-edits rule is what allows it.
+      const { event, generateCalls } = await evaluateEvent("s-ae-outside", "edit", ["/home/user/other/file.ts"], "all-edits", file);
+      assert.equal(event.effect, "allow");
+      assert.equal(event.message, "all-edits mode: edits allowed anywhere");
+      assert.equal(generateCalls, 0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("all-edits keeps the floor and the secret guard: dangerous edits still deny", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      const floor = await evaluateEvent("s-ae-floor", "edit", ["/etc/passwd"], "all-edits", file);
+      assert.equal(floor.event.effect, "deny");
+      const secret = await evaluateEvent("s-ae-floor", "edit", [".env.production"], "all-edits", file);
+      assert.equal(secret.event.effect, "deny");
+      for (const entry of readDecisionLog(file)) {
+        assert.equal(entry.mode, "all-edits");
+      }
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("all-edits leaves the rest of the flow to the tiers and the reviewer", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      const { event } = await evaluateEvent("s-ae-sudo", "shell", ["sudo apt install x"], "all-edits", file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "all-edits");
+    } finally {
+      cleanup();
     }
   });
 });
