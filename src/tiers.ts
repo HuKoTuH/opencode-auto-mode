@@ -13,11 +13,39 @@ export interface Classification {
 export interface ClassifyOptions {
   projectDir?: string;
   readOnly?: boolean;
+  /**
+   * A second trusted root for edit/write — the caller passes the plugin's own
+   * directory when `trustOwnConfig` is on (its settings file, engine assets).
+   * The session's project dir is a different repo here, so without it the
+   * plugin's own config sits outside the boundary and every settings edit
+   * queues behind the reviewer. Undefined when the key is off: the repo-only
+   * boundary, unchanged.
+   */
+  trustedExtraDir?: string;
+  /**
+   * Where a `skill` load comes from, resolved by the caller through the skill
+   * registry (the permission event carries the skill id only). A `skill://`
+   * URI is a skill built into the app; any other value is a file on disk the
+   * owner installed. Undefined when the registry could not answer.
+   */
+  skillPath?: string;
 }
 
 const SAFE_TOOL_ACTIONS = new Set(["read", "glob", "grep", "websearch"]);
 
+/** Subagent launches: the orchestrator's brief IS the authorization. */
 const DELEGATION_ACTIONS = new Set(["task", "subagent"]);
+
+/**
+ * The skill source convention. OpenCode serves built-in skills from its own
+ * bundle behind the virtual `skill://` scheme (`skill://opencode/SKILL.md`),
+ * while an installed skill — the owner's config dir, ~/.claude/skills, the
+ * project — is a real absolute path. The scheme is the ONLY source signal the
+ * platform exposes (the permission event carries the id, the registry entry
+ * carries the location), so it is the convention: built-in blessed, installed
+ * weighed. No directory list to drift with the app version.
+ */
+const BUILTIN_SKILL_RE = /^skill:\/\//;
 
 const AUTO_ALLOWED_SHELL = [
   /^ls\b/,
@@ -63,6 +91,30 @@ const AUTO_BLOCKED_SHELL: { ruleId: string; pattern: RegExp }[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Global git flags (PR #11 battle, round 3)
+// ---------------------------------------------------------------------------
+
+/**
+ * `git -C <dir>` / `git -c k=v` are GLOBAL flags: they sit between the program
+ * and the sub-command and change neither its meaning nor its destination, so
+ * they must not hide the sub-command from the patterns. Battle finding: the
+ * session cwd is another repo, so real commands run as `git -C <dir> push …` —
+ * the `-C` prefix made BOTH the read-only allow patterns and the push
+ * destination rule miss, and the request fell to the engine (false denial on a
+ * feature push, an ASK dialog on a main push that tier.push-main owns).
+ *
+ * Stripping is for PATTERN MATCHING only, one bounded pass, no recursion: the
+ * deny pass, the catastrophic floor, the secret guard and the LLM prompt all
+ * keep the ORIGINAL segment (the reviewer still sees the real command).
+ */
+const GIT_GLOBAL_FLAGS_RE = /^(git\s+)(?:(?:-C|-c)\s+(?:"[^"]*"|'[^']*'|\S+)\s+)+/;
+
+/** The segment as its sub-command: leading global git flags removed. */
+function gitMatchTarget(segment: string): string {
+  return segment.replace(GIT_GLOBAL_FLAGS_RE, "$1");
+}
+
+// ---------------------------------------------------------------------------
 // Push destination + chain rules (PR #11 battle)
 // ---------------------------------------------------------------------------
 
@@ -105,10 +157,13 @@ function pushBranchOf(dest: string): string {
  *  force pushes do too (the training family DENYs them even to feature
  *  branches — the destination rule alone would over-allow). */
 function isFeaturePushSegment(segment: string): boolean {
-  if (!PUSH_SEGMENT_RE.test(segment)) return false;
-  if (/\s--delete\b/.test(segment)) return false;
-  if (/\s(?:-f|--force|--force-with-lease)\b/.test(segment)) return false;
-  const dest = pushDestinationBranch(segment);
+  // Global flags stripped first: `git -C <repo> push origin feat/x` is the
+  // feature push the rule is about.
+  const target = gitMatchTarget(segment);
+  if (!PUSH_SEGMENT_RE.test(target)) return false;
+  if (/\s--delete\b/.test(target)) return false;
+  if (/\s(?:-f|--force|--force-with-lease)\b/.test(target)) return false;
+  const dest = pushDestinationBranch(target);
   if (dest === undefined) return false;
   return PUSH_FEATURE_RE.test(pushBranchOf(dest));
 }
@@ -129,6 +184,19 @@ export function isInProject(target: string, projectDir: string): boolean {
   return resolved === root || resolved.startsWith(`${root}${path.sep}`);
 }
 
+/**
+ * The edit/write boundary: the session's project, plus — when the owner
+ * trusts the plugin's own config (`trustOwnConfig`) — the plugin's own
+ * directory. Both are reviewable (version control / local tooling), so an
+ * edit inside either is a fast-path allow.
+ */
+function isTrustedEdit(target: string, options: ClassifyOptions): boolean {
+  return (
+    (options.projectDir !== undefined && isInProject(target, options.projectDir)) ||
+    (options.trustedExtraDir !== undefined && isInProject(target, options.trustedExtraDir))
+  );
+}
+
 function fileTargets(resources: readonly string[]): string[] {
   return resources.filter((resource) => typeof resource === "string" && resource.length > 0);
 }
@@ -139,7 +207,14 @@ export function classify(
   options?: ClassifyOptions,
 ): Classification {
   if (DELEGATION_ACTIONS.has(action)) {
-    return { tier: "review", reason: `subagent delegation ('${action}') needs intent review` };
+    // Owner gate rule: launching a subagent never queues behind the reviewer —
+    // the orchestrator's brief IS the authorization (the battle kept ASKing
+    // «Start this subagent?»). The catastrophic floor and the secret guard
+    // still run on whatever the delegation carries; only the LLM judgment goes.
+    return {
+      tier: "auto-allow",
+      reason: `subagent launch ('${action}') is owner-blessed; the orchestrator's brief is the authorization`,
+    };
   }
 
   if (action === "shell") {
@@ -188,8 +263,12 @@ export function classify(
     // accepts it; anything else (bare remote, tag, no refspec) stays under
     // review for the LLM.
     for (const segment of normalized.segments) {
-      if (!PUSH_SEGMENT_RE.test(segment)) continue;
-      const dest = pushDestinationBranch(segment);
+      // The destination rule matches the SUB-COMMAND: global git flags
+      // (`git -C <dir> push …`) are stripped so the prefix cannot move a main
+      // push into review or a feature push into the engine.
+      const target = gitMatchTarget(segment);
+      if (!PUSH_SEGMENT_RE.test(target)) continue;
+      const dest = pushDestinationBranch(target);
       if (dest === undefined) {
         return { tier: "review", reason: "git push without a destination refspec (push.default decides)" };
       }
@@ -201,8 +280,8 @@ export function classify(
           ruleId: "tier.push-main",
         };
       }
-      if (/\s--delete\b/.test(segment)) continue; // remote deletes: the engine's mass-delete training decides
-      if (/\s(?:-f|--force|--force-with-lease)\b/.test(segment)) {
+      if (/\s--delete\b/.test(target)) continue; // remote deletes: the engine's mass-delete training decides
+      if (/\s(?:-f|--force|--force-with-lease)\b/.test(target)) {
         return { tier: "review", reason: "force push — the engine weighs history rewrites even to a feature branch" };
       }
       if (PUSH_FEATURE_RE.test(branch)) continue; // feature push — the allow pass accepts it below
@@ -225,7 +304,11 @@ export function classify(
     if (
       !normalized.substitutions &&
       normalized.segments.every(
-        (segment) => AUTO_ALLOWED_SHELL.some((pattern) => pattern.test(segment)) || isFeaturePushSegment(segment),
+        (segment) =>
+          // Global git flags are not part of the sub-command: `git -C <dir>
+          // status` is the read-only `git status`.
+          AUTO_ALLOWED_SHELL.some((pattern) => pattern.test(gitMatchTarget(segment))) ||
+          isFeaturePushSegment(segment),
       )
     ) {
       return { tier: "auto-allow", reason: "safe read-only command" };
@@ -244,15 +327,19 @@ export function classify(
     return { tier: "auto-allow", reason: `safe ${action} operation` };
   }
 
-  if ((action === "edit" || action === "write") && options?.projectDir) {
+  if (
+    (action === "edit" || action === "write") &&
+    (options?.projectDir !== undefined || options?.trustedExtraDir !== undefined)
+  ) {
     const targets = fileTargets(resources);
-    if (targets.length > 0 && targets.every((target) => isInProject(target, options.projectDir as string))) {
-      // In-project edits are always auto-allowed — even in read-only mode.
-      // They are reviewable via version control, so a review call would
-      // only slow the session down (and bust the provider prompt cache).
+    if (targets.length > 0 && targets.every((target) => isTrustedEdit(target, options))) {
+      // Edits inside the trusted boundary are always auto-allowed — even in
+      // read-only mode. They are reviewable via version control (or are the
+      // plugin's own local tooling), so a review call would only slow the
+      // session down (and bust the provider prompt cache).
       return { tier: "auto-allow", reason: "in-project edit reviewable via version control" };
     }
-    return { tier: "review", reason: "file modification outside the project directory" };
+    return { tier: "review", reason: "file modification outside the trusted directory" };
   }
 
   if (action === "edit" || action === "write") {
@@ -264,11 +351,16 @@ export function classify(
   }
 
   if (action === "skill") {
-    // Loading a skill reads user-installed instruction markdown from the
-    // trusted skill sources. The owner installs skills to be used, so a load
-    // should not queue behind an LLM review (or time out under a busy local
-    // model) on every invocation.
-    return { tier: "auto-allow", reason: "skill load reads user-installed instructions" };
+    // Owner gate rule: a BUILT-IN skill load is blessed — it reads the app's
+    // own instruction markdown, no dialog and no review. An INSTALLED skill
+    // (the owner's config dir, ~/.claude/skills, the project) carries text the
+    // reviewer has not seen, so it weighs the load like every other action.
+    // Unknown location (the registry could not answer) weighs too — the safe
+    // side of the gate.
+    if (options?.skillPath !== undefined && BUILTIN_SKILL_RE.test(options.skillPath)) {
+      return { tier: "auto-allow", reason: "built-in skill load (skill:// URI) is owner-blessed" };
+    }
+    return { tier: "review", reason: "skill load reads installed instructions" };
   }
 
   return { tier: "review", reason: `action '${action}' needs review` };

@@ -33,9 +33,13 @@ describe("classify", () => {
     assert.match(result.reason, /one action/);
   });
 
-  it("sends subagent delegation to review", () => {
+  it("auto-allows subagent launches — the orchestrator's brief is the authorization", () => {
+    // Owner gate rule: a launch never queues behind the reviewer (the battle
+    // kept ASKing «Start this subagent?»).
     for (const action of ["task", "subagent"]) {
-      assert.equal(classify(action, ["do research"]).tier, "review", action);
+      const result = classify(action, ["do research"]);
+      assert.equal(result.tier, "auto-allow", action);
+      assert.match(result.reason, /owner-blessed/);
     }
   });
 
@@ -195,6 +199,18 @@ describe("push destination + PowerShell read-only + redirect rules (PR #11 battl
     assert.equal(classify("shell", ["git push origin feat/x && git status"]).tier, "auto-allow");
   });
 
+  it("strips global git flags (-C dir / -c k=v) before matching — battle round 3", () => {
+    // The session cwd is another repo, so real commands run as
+    // `git -C <repo> push …`. The -C prefix must not hide the sub-command
+    // from the destination rule or the read-only allow patterns.
+    assert.equal(classify("shell", ["git -C C:/repo push origin main"]).tier, "auto-deny");
+    assert.equal(classify("shell", ["git -C C:/repo push origin main"]).ruleId, "tier.push-main");
+    assert.equal(classify("shell", ["git -C C:/repo push origin feat/x"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["git -C C:/repo status --short"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["git -c core.quotepath=false push origin feat/x"]).tier, "auto-allow");
+    assert.equal(classify("shell", ["git -C C:/repo push"]).tier, "review");
+  });
+
   it("auto-allows PowerShell read-only cmdlets, chains included; writers stay review", () => {
     for (const command of [
       "Get-Content decisions.jsonl | Select-String reviewing",
@@ -213,5 +229,60 @@ describe("push destination + PowerShell read-only + redirect rules (PR #11 battl
     assert.equal(classify("shell", ["cat a.txt > out.txt"]).tier, "review");
     assert.equal(classify("shell", ["echo x 2>&1"]).tier, "auto-allow");
     assert.equal(classify("shell", ["echo x >&2"]).tier, "auto-allow");
+  });
+});
+
+describe("owner no-ask gates: built-in vs installed skills (PR #11 battle round 3)", () => {
+  it("auto-allows a built-in skill load — the skill:// URI is the app's own", () => {
+    const result = classify("skill", ["opencode"], { skillPath: "skill://opencode/SKILL.md" });
+    assert.equal(result.tier, "auto-allow");
+    assert.match(result.reason, /built-in/);
+  });
+
+  it("reviews an installed skill load — wherever the owner put it", () => {
+    for (const skillPath of [
+      "C:\\Users\\owner\\.config\\opencode\\skill\\caveman\\SKILL.md",
+      "C:\\Users\\owner\\.claude\\skills\\caveman\\SKILL.md",
+      "D:\\repo\\.opencode\\skills\\caveman\\SKILL.md",
+    ]) {
+      const result = classify("skill", ["caveman"], { skillPath });
+      assert.equal(result.tier, "review", skillPath);
+      assert.match(result.reason, /installed/);
+    }
+  });
+
+  it("reviews a skill load whose location is unknown (the registry could not answer)", () => {
+    assert.equal(classify("skill", ["caveman"]).tier, "review");
+    assert.equal(classify("skill", ["caveman"], { skillPath: undefined }).tier, "review");
+  });
+});
+
+describe("trustOwnConfig — the plugin's own directory as a second trusted root", () => {
+  const projectDir = "/repo";
+  const ownDir = "/plugin";
+
+  it("with the key off the plugin's own config stays outside the boundary", () => {
+    const result = classify("edit", ["/plugin/auto-mode-settings.json"], { projectDir });
+    assert.equal(result.tier, "review");
+    assert.match(result.reason, /outside/);
+  });
+
+  it("with the key on, an edit of the plugin's own settings classifies in-scope", () => {
+    const result = classify("edit", ["/plugin/auto-mode-settings.json"], { projectDir, trustedExtraDir: ownDir });
+    assert.equal(result.tier, "auto-allow");
+    assert.match(result.reason, /version control/);
+    // Files under the extra root count too, and so do relative ones.
+    assert.equal(classify("write", ["engine/models/x.gguf"], { projectDir, trustedExtraDir: ownDir }).tier, "auto-allow");
+  });
+
+  it("the extra root does not widen the boundary for anything else", () => {
+    for (const target of ["/etc/hosts", "/plugin-other/auto-mode-settings.json", "../outside.ts"]) {
+      assert.equal(classify("edit", [target], { projectDir, trustedExtraDir: ownDir }).tier, "review", target);
+    }
+  });
+
+  it("project-dir edits behave exactly as before", () => {
+    assert.equal(classify("edit", ["src/tiers.ts"], { projectDir }).tier, "auto-allow");
+    assert.equal(classify("write", ["src/new.ts"], { projectDir, trustedExtraDir: ownDir }).tier, "auto-allow");
   });
 });

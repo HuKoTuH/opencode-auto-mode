@@ -42,7 +42,9 @@ export function binaryAssetName(
 
 // Plugin root (the directory holding src/). fileURLToPath, not URL.pathname:
 // on Windows pathname keeps a leading "/" that node:fs then cannot stat.
-const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
+// Exported: the trusted-boundary rule (trustOwnConfig) makes this directory
+// editable, and src/index.ts is where that option is wired.
+export const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 export function resolveBinaryDir(settings: AutoModeSettings): string {
   return settings.engineBinaryDir || path.join(PLUGIN_ROOT, "engine", "bin");

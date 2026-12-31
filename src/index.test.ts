@@ -754,6 +754,68 @@ describe("evaluate guard order (floor → secret → tier)", () => {
   });
 });
 
+describe("owner no-ask gates (subagent launch, built-in skill)", () => {
+  // The gate rules short-circuit BEFORE the reviewer: the fake generate here
+  // DENIES everything, so an "allow" effect proves the LLM was never asked.
+  const ctx = {
+    session: {
+      get: async () => ({ location: { directory: "/repo" } }),
+      context: async () => [] as unknown[],
+    },
+    generate: { text: async () => ({ text: "DENY: the reviewer would have said no" }) },
+  };
+
+  /** The same context with a skill registry that places each id. */
+  function withSkills(paths: Record<string, string>) {
+    return {
+      ...ctx,
+      skill: {
+        list: async () => ({ data: Object.entries(paths).map(([id, path]) => ({ id, path })) }),
+      },
+    };
+  }
+
+  async function evaluateAction(
+    context: typeof ctx | ReturnType<typeof withSkills>,
+    sessionID: string,
+    action: string,
+    resources: string[],
+    file: string,
+  ): Promise<Evaluation> {
+    const event: Evaluation = { sessionID, action, resources, effect: "ask" };
+    await evaluate(
+      context,
+      event,
+      { reviewerModel: undefined, reviewScope: "all", policy: defaultPolicy(), allowInProjectEdits: true, file },
+      log,
+    );
+    return event;
+  }
+
+  it("a subagent launch is allowed without consulting the reviewer", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-gate-"));
+    try {
+      const event = await evaluateAction(ctx, "s-gate-task", "task", ["do research"], path.join(dir, "d.jsonl"));
+      assert.equal(event.effect, "allow");
+      assert.match(event.message ?? "", /owner-blessed/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a built-in skill load is allowed without consulting the reviewer", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-gate-"));
+    try {
+      const context = withSkills({ opencode: "skill://opencode/SKILL.md" });
+      const event = await evaluateAction(context, "s-gate-skill", "skill", ["opencode"], path.join(dir, "d.jsonl"));
+      assert.equal(event.effect, "allow");
+      assert.match(event.message ?? "", /built-in skill/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("escalate (reviewer failure)", () => {
   it("persists the escalation row — verdict ASK, ruleId llm:escalate", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-escalate-"));

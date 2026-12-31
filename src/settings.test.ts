@@ -276,3 +276,36 @@ describe("engine settings", () => {
     assert.ok(tiny.file.endsWith("Q4_K_M-imat.gguf"));
   });
 });
+
+describe("trustOwnConfig (local-only trusted boundary)", () => {
+  it("defaults to false — the git version of the repo does not enable it", () => {
+    assert.equal(DEFAULT_SETTINGS.trustOwnConfig, false);
+  });
+
+  it("loads from a valid partial file over the defaults", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-settings-"));
+    try {
+      const file = path.join(dir, "auto-mode-settings.json");
+      fs.writeFileSync(file, JSON.stringify({ trustOwnConfig: true }));
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.posture, "ready");
+      assert.equal(result.settings.trustOwnConfig, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a wrong-typed value degrades the file, naming the key", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-settings-"));
+    try {
+      const file = path.join(dir, "auto-mode-settings.json");
+      fs.writeFileSync(file, JSON.stringify({ trustOwnConfig: "yes" }));
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.posture, "degraded");
+      assert.match(result.reason ?? "", /trustOwnConfig/);
+      assert.deepEqual(result.settings, DEFAULT_SETTINGS);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
