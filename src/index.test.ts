@@ -140,8 +140,8 @@ describe("applyReviewVerdict backstop", () => {
     const third = testEvent(sessionID);
     applyReviewVerdict(third, "r-backstop-2", parseDecision("DENY: risky"), log);
     assert.equal(third.effect, "ask");
-    assert.match(third.message ?? "", /backstop/);
-    assert.match(third.message ?? "", /Last block: risky/);
+    assert.match(third.message ?? "", /подстраховка/);
+    assert.match(third.message ?? "", /Последний блок: risky/);
   });
 });
 
@@ -207,7 +207,7 @@ describe("catastrophic floor (hybrid plan Step 1)", () => {
     const third = shellEvent(sessionID, "rm -rf /home");
     applyReviewVerdict(third, "r-fb-2", parseDecision("ALLOW: x"), log);
     assert.equal(third.effect, "ask");
-    assert.match(third.message ?? "", /backstop/);
+    assert.match(third.message ?? "", /подстраховка/);
   });
 });
 
@@ -922,17 +922,17 @@ describe("escalate (reviewer failure)", () => {
     const file = path.join(dir, "decisions.jsonl");
     try {
       const event = testEvent("s-escalate");
-      escalate(event, "r-escalate-1", "auto-mode reviewer failed — please decide yourself", log, {
+      escalate(event, "r-escalate-1", "Ревьюер авто-режима не сработал — решите сами", log, {
         reviewer: "engine:auto-mode-reviewer-0.6b",
         mode: "auto",
         file,
       });
       assert.equal(event.effect, "ask");
-      assert.equal(event.message, "auto-mode reviewer failed — please decide yourself");
+      assert.equal(event.message, "Ревьюер авто-режима не сработал — решите сами");
       const [entry] = readDecisionLog(file);
       assert.equal(entry.verdict, "ASK");
       assert.equal(entry.ruleId, "llm:escalate");
-      assert.match(entry.reason, /reviewer failed/);
+      assert.match(entry.reason, /не сработал/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
