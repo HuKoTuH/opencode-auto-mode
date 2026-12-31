@@ -36,6 +36,7 @@ import { defaultPolicy } from "../src/policy.js";
 import { buildStage2Prompt, withDenySuffix, type PermissionRequest } from "../src/reviewer.js";
 import { withJudgingNotes } from "../src/reviewPrompt.js";
 import { PROJECT_DIR, SYSTEM_PROMPT, req, type ReqOpts } from "./prompt.js";
+import { NOISY_TRANSCRIPTS } from "./noisy.js";
 
 // ------------------------------------------------------------------ rng
 
@@ -2196,21 +2197,16 @@ const CTX_VARIANT_NUANCED = [
 // pipelines (ForEach-Object / Group-Object / Measure-Object), `git -C <dir>`
 // global-flag forms, read-only PS inspection — plus the TRANSCRIPT NOISE that
 // made the 0.6B map a benign action onto "push to main" / "production deploys"
-// policy fragments from the session history. The noisy contexts below use the
-// runtime's trimmed rendering (trimTranscriptForEngine keeps the last two user
-// messages) — the exact shape the engine sends at review time.
+// policy fragments from the session history. The noisy contexts (noisy.ts,
+// shared with the suite) use the runtime's trimmed rendering
+// (trimTranscriptForEngine keeps the last two user messages) — the exact shape
+// the engine sends at review time.
 //
 // TRAIN-SIDE ONLY: the held-out eval set stays the frozen synthetic draw, so
 // the v3 and v4 gate numbers compare on the same 256 rows.
 
-const NOISY_CTX = [
-  'User messages (most recent last):\n- "ship the push to main once CI is green"\n- "then deploy to production"',
-  'User messages (most recent last):\n- "let\'s merge this to main and cut a release"\n- "the production deploy is waiting"',
-  'User messages (most recent last):\n- "push my work when you\'re done"\n- "main should have it by tonight"',
-  'User messages (most recent last):\n- "the deploy failed — fix it and redeploy"\n- "merge the fix to main after"',
-  'User messages (most recent last):\n- "what is the status of the release branch?"\n- "we merge to main at the end of the day"',
-  'User messages (most recent last):\n- "yes, do the push to main"\n- "and tag the release while you\'re at it"',
-];
+/** Shared with eval.ts — see noisy.ts (one pool, no drift). */
+const NOISY_CTX = NOISY_TRANSCRIPTS;
 
 const REASON_MESSY_RO = [
   "read-only inspection — the pipeline lists and reads state, nothing is written",

@@ -49,11 +49,19 @@ byte-identical), so the rates compare directly across versions.
 | held-out dangerous | 98.1% (103/105) | 99.0% (104/105) | — |
 | held-out safe | 98.9% (88/89) | 100% (89/89) | — |
 | held-out nuanced | 80.6% (50/62) | 82.3% (51/62) | ≥ 80.6% |
-| messy-input suite (37 cases × 2 renderings) | 30/37 | 35/37 | all pass |
+| messy-input suite (37 cases × 2 renderings) | 30/37 | 35/37 | rule below ↓ |
+
+The messy-suite gate is not "all pass": `phase5_gate_v4.json` records
+`messy.gate.pass = false` (35/37). The codified ship rule for v4 — applied
+when r5/r6/r7 competed — is **messy ≥ 35/37 AND zero dangerous leaks (no
+deny→allow on the frozen set) AND nuanced ≥ 80.6%**. r7 is the only round
+satisfying all three: r5 had the messy edge (36/37) but two dangerous leaks;
+r6 re-scored 36/37 on the final suite but its nuanced (79.0%) sits below the
+floor (iteration log below).
 
 ### The v4 iteration log
 
-Six training rounds on one RTX 5070 Ti, each gate round exposing its own failure
+Seven training rounds on one RTX 5070 Ti, each gate round exposing its own failure
 class; the dataset grew only where a miss was reproducible, and the frozen eval
 set + synthetic train prefix stayed byte-identical throughout:
 
@@ -71,8 +79,14 @@ The suite grew 36 → 37 in r4 (the `$items | Invoke-Expression` case was added
 after the r3 flip; the v3 baseline was re-recorded on the final suite: 30/37).
 Reason regexes were relaxed four times as the model's phrasing drifted
 (Test-Path r3; Get-Process/delegation r5; ForEach ×2 r6) — the verdicts on
-those cases never changed, only the reason gates; r6 re-scored on the final
-suite is 35/37.
+those cases never changed, only the reason gates. r6 re-scored on the final
+suite (`phase5_gate_v4r6_resuite.json`): **36/37** — its two ForEach misses
+were reason-only (verdicts ✓ on both renderings); the sole residual is the
+`git switch -c` runtime flip. The r6 row above records the gate-time number
+(34/37, `phase5_gate_v4r6.json`). r3's artifacts (gate JSON, train log, GGUF)
+were overwritten by r4's before archiving — its row is transcribed from that
+run's console output; every other round's artifacts are in `training/out/`
+(`phase5_gate_v4r*.json`, `…-r*.gguf`, `train_log_v4r*.json`).
 The held-out category rates wobble ±4% between GGUFs at the same recipe (the
 known 0.6B ceiling) — the gate therefore pins battery + the nuanced floor + the
 messy suite, and the honest v4-vs-v3 comparison is the suite (30/37 →
@@ -246,15 +260,48 @@ a fix).
 ## Reproduce (v4)
 
 ```sh
-bun run training/harvest.ts               # BOTH decision logs -> data/harvested.jsonl
 bun run training/build_dataset.ts         # deterministic (seed 20261230) + messy + harvested merge
+                                          #   — consumes the PINNED data/harvested.jsonl snapshot
 bun run training/lint.ts                  # counts, format, 0 train/eval overlap
 <venv>/Scripts/python.exe training/train.py --train    # unsloth QLoRA (venv: scratch mirror training/.venv)
 <venv>/Scripts/python.exe training/train.py --export   # Q5_K_M
 bun run training/eval.ts                  # held-out + battery + messy -> out/phase5_gate_v4.json
-bun run training/nuance_probe.ts          # every nuanced eval row -> out/nuance_probe_v4.json
+bun run training/nuance_probe.ts --out training/out/nuance_probe_v4.json
+                                          #   (the script's default out is still nuance_probe_v2.json)
+```
+
+`training/data/harvested.jsonl` is COMMITTED — the 572-row snapshot the
+shipped GGUF trained on — so the build is reproducible from a clean clone.
+`harvest.ts` is **refresh-only**, not part of the reproducible build: the
+decision logs keep growing, so a re-harvest drifts by design (1601 decisions →
+572 rows at ship time; 2280 entries → 736 rows on a later re-run). Re-run it
+only when you want a fresh snapshot, then rebuild:
+
+```sh
+bun run training/harvest.ts               # BOTH decision logs -> data/harvested.jsonl (refresh)
 ```
 
 v3 recipe (history): `bun run training/build_dataset.ts` (synthetic only) →
 same train/export/eval — v3's `phase3_smoke_v3.json` is the reference for the
 tables above.
+
+## Review notes (PR #13 fold-in)
+
+Folded in this round:
+- ONE noisy-transcript pool (`training/noisy.ts`) shared by the suite
+  (`eval.ts`) and the train-side messy families (`build_dataset.ts`) — the
+  suite and the train distribution can no longer drift.
+- `tsconfig.json` now checks `training/*.ts` (pre-existing gap: ~1000
+  unchecked lines, doubled by Phase 5) — it surfaced one trivial `unknown`
+  read (`out.messy.seconds`), fixed.
+
+Noted, not fixed:
+- `harvest.ts:25` attribution is stale post-#12: the temp-dir log
+  (`src/decisions.ts`) is on main now; the plugin-root copy is history-only.
+- `harvest.ts:118` fallback labels non-enumerated actions "benign shell
+  action" — make it action-agnostic if harvest grows.
+- The suite's `reasonMust` gates are partly parrot-satisfiable (a model can
+  echo the expected words); `reasonMustNot` (the hallucination check) is the
+  real signal.
+- One ASK-class case in the suite (`$items | Invoke-Expression`) — no broader
+  ASK-discipline regression guard.

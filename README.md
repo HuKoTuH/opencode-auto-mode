@@ -153,12 +153,12 @@ is configurable from the settings menu (TUI and CLI).
 
 The default engine model is a purpose-built reviewer: a QLoRA (r16/α32,
 4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on 3,547 permission
-requests — the synthetic corpus (2,563 rows labelled by a 35B teacher,
-hard-gold DENY for canonical dangerous commands, contrast pairs for every
-confusable), plus 206 messy-input rows (rtk / PowerShell / `git -C` battle
-shapes paired with noisy-transcript contrast rows, each mirrored under the
-live judging-notes overlay), plus 572 **harvested real decisions** from the
-plugin's own audit log — exported as Q5_K_M. It
+requests — 2,303 synthetic rows (35B-teacher-labelled, hard-gold DENY for
+canonical dangerous commands, contrast pairs for every confusable) + 260
+runtime-format augmentations + 206 messy-input rows (rtk / PowerShell /
+`git -C` battle shapes paired with noisy-transcript contrast rows, each
+mirrored under the live judging-notes overlay: +206) + 572 **harvested real
+decisions** from the plugin's own audit log — exported as Q5_K_M. It
 was trained on the plugin's own prompt format — system + user, one verdict
 line — and the engine path sends exactly that format, so there is no
 train/serve mismatch.
