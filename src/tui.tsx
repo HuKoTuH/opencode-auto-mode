@@ -31,6 +31,11 @@ function truncate(value: string, max: number): string {
   return value.length > max ? value.slice(0, max - 1) + "…" : value;
 }
 
+/** Russian display label for a session mode value (the RPC "auto" | "read-only"). */
+function modeLabel(mode: "auto" | "read-only"): string {
+  return mode === "read-only" ? "только чтение" : "авто";
+}
+
 // `ctx.data.session.list()` is unreliable across betas: on 0.0.0-beta-17823
 // the host's session store memo never invalidates, so iterating sessions to
 // find pending permissions sees an empty list forever. Instead the badge is
@@ -54,8 +59,8 @@ function Badge(props: {
     commands: [
       {
         id: "auto-mode.allow",
-        title: "Allow pending permission",
-        group: "Auto-mode",
+        title: "Одобрить ожидающий запрос",
+        group: "Авто-режим",
         palette: true,
         bind: props.allowKey,
         // Only real, escalated requests can be answered — during review no
@@ -67,8 +72,8 @@ function Badge(props: {
       },
       {
         id: "auto-mode.deny",
-        title: "Deny pending permission",
-        group: "Auto-mode",
+        title: "Отклонить ожидающий запрос",
+        group: "Авто-режим",
         palette: true,
         bind: props.denyKey,
         enabled: () => props.pending()?.escalated === true,
@@ -83,7 +88,7 @@ function Badge(props: {
     const p = props.pending();
     return p !== undefined && !p.escalated;
   });
-  const label = createMemo(() => (thinking() ? "reviewing" : "needs your approval"));
+  const label = createMemo(() => (thinking() ? "проверяю" : "ждёт вашего решения"));
 
   // The glyph comes from opentui's intrinsic <spinner>, not our own timer:
   // npm installs can split solid-js into two instances (the plugin's exact
@@ -93,7 +98,7 @@ function Badge(props: {
   return (
     <box flexDirection="row" gap={1}>
       <spinner frames={SPINNER_FRAMES} interval={120} color={theme.text.feedback.warning.base} />
-      <text fg={theme.text.feedback.warning.base}>auto-mode {label()}</text>
+      <text fg={theme.text.feedback.warning.base}>авто-режим: {label()}</text>
     </box>
   );
 }
@@ -110,37 +115,37 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
   const prompt = (title: string, placeholder: string): Promise<string | undefined> =>
     ctx.ui.dialog.prompt({ title, placeholder });
 
-  const param = await select("Auto-mode settings", [
-    { title: "Model", value: "model", description: "inherit the session model, or set an explicit one" },
-    { title: "Reasoning variant", value: "variant", description: "inherit, low, off (none), or a custom id" },
-    { title: "Review timeout", value: "reviewTimeoutMs", description: "how long one review attempt waits" },
-    { title: "Max review attempts", value: "maxReviewAttempts", description: "attempts per review stage before escalating" },
-    { title: "Retry delay", value: "retryDelayMs", description: "pause between review attempts" },
-    { title: "Context timeout", value: "contextTimeoutMs", description: "session / transcript lookup wait" },
-    { title: "Max consecutive denials", value: "maxConsecutiveDenials", description: "backstop before asking the user" },
-    { title: "Max total denials", value: "maxTotalDenials", description: "backstop before asking the user" },
-    { title: "Review scope", value: "reviewScope", description: "review every permission, or only 'ask' ones" },
-    { title: "Allow in-project edits", value: "allowInProjectEdits", description: "auto-allow edit/write inside the project" },
-    { title: "Secret protection", value: "secretProtection", description: "hard block on reading/writing .env, keys, credentials" },
-    { title: "Safety level", value: "safetyLevel", description: "standard (ASK allowed), strict (fail-closed), paranoid (maximal conservatism)" },
-    { title: "Use second slot for reviewer", value: "useSecondSlot", description: "Strata parallel=2 keeps chat cache in slot 0" },
-    { title: "Engine enabled", value: "engineEnabled", description: "run reviews on the plugin's own llama-server" },
-    { title: "Engine thinking", value: "engineThinking", description: "emit reasoning via chat_template_kwargs.enable_thinking" },
-    { title: "Engine backend", value: "engineBackend", description: "cpu (default), cuda, vulkan" },
-    { title: "Engine binary dir", value: "engineBinaryDir", description: "where llama-server is downloaded" },
-    { title: "Engine models dir", value: "engineModelsDir", description: "where GGUF models are downloaded" },
-    { title: "Engine model", value: "engineModel", description: "preset, HF repo+file, or local path" },
-    { title: "Engine port", value: "enginePort", description: "local port for llama-server" },
-    { title: "Engine context size", value: "engineContextSize", description: "reviewer context window" },
+  const param = await select("Настройки авто-режима", [
+    { title: "Модель", value: "model", description: "наследовать модель сессии или задать явную" },
+    { title: "Вариант рассуждения", value: "variant", description: "inherit, low, off (none) или свой id" },
+    { title: "Таймаут ревью", value: "reviewTimeoutMs", description: "сколько ждёт одна попытка ревью" },
+    { title: "Максимум попыток ревью", value: "maxReviewAttempts", description: "попыток на стадию ревью перед эскалацией" },
+    { title: "Задержка повтора", value: "retryDelayMs", description: "пауза между попытками ревью" },
+    { title: "Таймаут контекста", value: "contextTimeoutMs", description: "ожидание поиска сессии / транскрипта" },
+    { title: "Максимум отказов подряд", value: "maxConsecutiveDenials", description: "подстраховка перед вопросом к пользователю" },
+    { title: "Максимум отказов всего", value: "maxTotalDenials", description: "подстраховка перед вопросом к пользователю" },
+    { title: "Область ревью", value: "reviewScope", description: "ревьюить каждое разрешение или только 'ask'" },
+    { title: "Разрешить правки внутри проекта", value: "allowInProjectEdits", description: "авто-разрешение edit/write внутри проекта" },
+    { title: "Защита секретов", value: "secretProtection", description: "жёсткий блок на чтение/запись .env, ключей, credentials" },
+    { title: "Уровень безопасности", value: "safetyLevel", description: "standard (ASK разрешён), strict (fail-closed), paranoid (максимальный консервативизм)" },
+    { title: "Второй слот для ревьюера", value: "useSecondSlot", description: "Strata parallel=2 держит кэш чата в слоте 0" },
+    { title: "Движок включён", value: "engineEnabled", description: "ревью на собственном llama-server плагина" },
+    { title: "Размышления движка", value: "engineThinking", description: "выводить рассуждение через chat_template_kwargs.enable_thinking" },
+    { title: "Бэкенд движка", value: "engineBackend", description: "cpu (по умолчанию), cuda, vulkan" },
+    { title: "Каталог бинарников движка", value: "engineBinaryDir", description: "куда скачивается llama-server" },
+    { title: "Каталог моделей движка", value: "engineModelsDir", description: "куда скачиваются GGUF-модели" },
+    { title: "Модель движка", value: "engineModel", description: "пресет, HF-репозиторий+файл или локальный путь" },
+    { title: "Порт движка", value: "enginePort", description: "локальный порт llama-server" },
+    { title: "Размер контекста движка", value: "engineContextSize", description: "окно контекста ревьюера" },
   ]);
   if (!param) return;
 
   let next: AutoModeSettings = { ...current };
   if (param === "model") {
-    const mode = await select("Model", [
-      { title: "Inherit session model", value: "inherit", description: "follow the model picked in the UI" },
-      { title: "Explicit model", value: "explicit", description: "set providerID and model id below" },
-      { title: "Built-in model", value: "builtin", description: "the plugin's researched reviewer model" },
+    const mode = await select("Модель", [
+      { title: "Наследовать модель сессии", value: "inherit", description: "следовать модели, выбранной в UI" },
+      { title: "Явная модель", value: "explicit", description: "задать providerID и id модели ниже" },
+      { title: "Встроенная модель", value: "builtin", description: "исследованная модель ревьюера плагина" },
     ]);
     if (!mode) return;
     if (mode === "explicit") {
@@ -154,11 +159,11 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
       next = { ...current, modelMode: "inherit" };
     }
   } else if (param === "variant") {
-    const mode = (await select("Reasoning variant", [
-      { title: "Inherit session variant", value: "inherit", description: "cache-safe: same effort as the session" },
-      { title: "Low", value: "low", description: "force low effort" },
-      { title: "Off", value: "off", description: "disable reasoning (variant 'none')" },
-      { title: "Custom", value: "custom", description: "type a variant id below" },
+    const mode = (await select("Вариант рассуждения", [
+      { title: "Наследовать вариант сессии", value: "inherit", description: "безопасно для кэша: то же усилие, что у сессии" },
+      { title: "Низкий", value: "low", description: "принудительно низкое усилие" },
+      { title: "Выкл", value: "off", description: "отключить рассуждение (вариант 'none')" },
+      { title: "Свой", value: "custom", description: "ввести id варианта ниже" },
     ])) as VariantMode;
     if (!mode) return;
     if (mode === "custom") {
@@ -169,7 +174,7 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
       next = { ...current, variantMode: mode };
     }
   } else if (param === "reviewTimeoutMs") {
-    const value = await select("Review timeout", [
+    const value = await select("Таймаут ревью", [
       { title: "30 s", value: 30_000 },
       { title: "60 s", value: 60_000 },
       { title: "90 s", value: 90_000 },
@@ -178,7 +183,7 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     if (value === undefined) return;
     next = { ...current, reviewTimeoutMs: value };
   } else if (param === "maxReviewAttempts") {
-    const value = await select("Max review attempts", [
+    const value = await select("Максимум попыток ревью", [
       { title: "1", value: 1 },
       { title: "2", value: 2 },
       { title: "3", value: 3 },
@@ -187,7 +192,7 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     if (value === undefined) return;
     next = { ...current, maxReviewAttempts: value };
   } else if (param === "retryDelayMs") {
-    const value = await select("Retry delay", [
+    const value = await select("Задержка повтора", [
       { title: "500 ms", value: 500 },
       { title: "1 s", value: 1_000 },
       { title: "2 s", value: 2_000 },
@@ -195,14 +200,14 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     if (value === undefined) return;
     next = { ...current, retryDelayMs: value };
   } else if (param === "contextTimeoutMs") {
-    const value = await select("Context timeout", [
+    const value = await select("Таймаут контекста", [
       { title: "3 s", value: 3_000 },
       { title: "5 s", value: 5_000 },
     ]);
     if (value === undefined) return;
     next = { ...current, contextTimeoutMs: value };
   } else if (param === "maxConsecutiveDenials") {
-    const value = await select("Max consecutive denials", [
+    const value = await select("Максимум отказов подряд", [
       { title: "2", value: 2 },
       { title: "3", value: 3 },
       { title: "5", value: 5 },
@@ -210,7 +215,7 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     if (value === undefined) return;
     next = { ...current, maxConsecutiveDenials: value };
   } else if (param === "maxTotalDenials") {
-    const value = await select("Max total denials", [
+    const value = await select("Максимум отказов всего", [
       { title: "10", value: 10 },
       { title: "20", value: 20 },
       { title: "30", value: 30 },
@@ -218,98 +223,98 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
     if (value === undefined) return;
     next = { ...current, maxTotalDenials: value };
   } else if (param === "reviewScope") {
-    const value = (await select("Review scope", [
-      { title: "All permissions", value: "all" },
-      { title: "Only 'ask' permissions", value: "prompts" },
+    const value = (await select("Область ревью", [
+      { title: "Все разрешения", value: "all" },
+      { title: "Только 'ask'", value: "prompts" },
     ])) as ReviewScope;
     if (!value) return;
     next = { ...current, reviewScope: value };
   } else if (param === "allowInProjectEdits") {
-    const value = await select("Allow in-project edits", [
-      { title: "Yes", value: true },
-      { title: "No", value: false },
+    const value = await select("Разрешить правки внутри проекта", [
+      { title: "Да", value: true },
+      { title: "Нет", value: false },
     ]);
     if (value === undefined) return;
     next = { ...current, allowInProjectEdits: value };
   } else if (param === "secretProtection") {
-    const value = await select("Secret protection", [
-      { title: "Yes", value: true, description: "hard block on content access to secret paths" },
-      { title: "No", value: false, description: "the LLM weighs secrets; no deterministic block" },
+    const value = await select("Защита секретов", [
+      { title: "Да", value: true, description: "жёсткий блок на доступ к содержимому секретных путей" },
+      { title: "Нет", value: false, description: "LLM взвешивает секреты; без детерминированного блока" },
     ]);
     if (value === undefined) return;
     next = { ...current, secretProtection: value };
   } else if (param === "safetyLevel") {
-    const value = (await select("Safety level", [
-      { title: "Standard", value: "standard", description: "ALLOW/DENY/ASK — the LLM judges ambiguity" },
-      { title: "Strict", value: "strict", description: "ASK collapses to DENY — fail-closed" },
-      { title: "Paranoid", value: "paranoid", description: "strict + maximal conservatism in the reviewer prompt" },
+    const value = (await select("Уровень безопасности", [
+      { title: "Стандартный", value: "standard", description: "ALLOW/DENY/ASK — LLM решает неопределённость" },
+      { title: "Строгий", value: "strict", description: "ASK сворачивается в DENY — fail-closed" },
+      { title: "Параноидальный", value: "paranoid", description: "strict + максимальный консервативизм в промпте ревьюера" },
     ])) as SafetyLevel;
     if (!value) return;
     next = { ...current, safetyLevel: value };
   } else if (param === "useSecondSlot") {
-    const value = await select("Use second slot for reviewer", [
-      { title: "Yes", value: true, description: "reviews run without serializeReview" },
-      { title: "No", value: false, description: "reviews serialize behind each other" },
+    const value = await select("Второй слот для ревьюера", [
+      { title: "Да", value: true, description: "ревью идут без serializeReview" },
+      { title: "Нет", value: false, description: "ревью сериализуются друг за другом" },
     ]);
     if (value === undefined) return;
     next = { ...current, useSecondSlotForReviewer: value };
   } else if (param === "engineEnabled") {
-    const value = await select("Engine enabled", [
-      { title: "Yes", value: true, description: "reviews run on the plugin's own llama-server" },
-      { title: "No", value: false, description: "reviews run through ctx.generate.text" },
+    const value = await select("Движок включён", [
+      { title: "Да", value: true, description: "ревью идут на собственном llama-server плагина" },
+      { title: "Нет", value: false, description: "ревью идут через ctx.generate.text" },
     ]);
     if (value === undefined) return;
     next = { ...current, engineEnabled: value };
   } else if (param === "engineThinking") {
-    const value = await select("Engine thinking", [
-      { title: "Yes", value: true, description: "emit reasoning via chat_template_kwargs.enable_thinking" },
-      { title: "No", value: false, description: "thinking off — the strict+fast default for reviews" },
+    const value = await select("Размышления движка", [
+      { title: "Да", value: true, description: "выводить рассуждение через chat_template_kwargs.enable_thinking" },
+      { title: "Нет", value: false, description: "рассуждение выключено — строгий+быстрый режим по умолчанию для ревью" },
     ]);
     if (value === undefined) return;
     next = { ...current, engineThinking: value };
   } else if (param === "engineBackend") {
-    const value = (await select("Engine backend", [
-      { title: "cpu", value: "cpu", description: "CPU only (default)" },
-      { title: "cuda", value: "cuda", description: "NVIDIA GPU" },
-      { title: "vulkan", value: "vulkan", description: "Vulkan GPU" },
+    const value = (await select("Бэкенд движка", [
+      { title: "cpu", value: "cpu", description: "только CPU (по умолчанию)" },
+      { title: "cuda", value: "cuda", description: "GPU NVIDIA" },
+      { title: "vulkan", value: "vulkan", description: "GPU Vulkan" },
     ])) as EngineBackend;
     if (!value) return;
     next = { ...current, engineBackend: value };
   } else if (param === "engineBinaryDir") {
-    const dir = await prompt("Engine binary dir", "<plugin>/engine/bin");
+    const dir = await prompt("Каталог бинарников движка", "<plugin>/engine/bin");
     if (dir === undefined) return;
     next = { ...current, engineBinaryDir: dir };
   } else if (param === "engineModelsDir") {
-    const dir = await prompt("Engine models dir", "<plugin>/engine/models");
+    const dir = await prompt("Каталог моделей движка", "<plugin>/engine/models");
     if (dir === undefined) return;
     next = { ...current, engineModelsDir: dir };
   } else if (param === "engineModel") {
-    const choice = await select("Engine model", [
+    const choice = await select("Модель движка", [
       ...ENGINE_PRESETS.map((p) => ({ title: p.label, value: p.id, description: p.blurb })),
-      { title: "Custom HF repo+file", value: "custom-hf", description: "download a GGUF from any HF repo" },
-      { title: "Local path", value: "local-path", description: "use a GGUF already on disk" },
+      { title: "Свой HF-репозиторий+файл", value: "custom-hf", description: "скачать GGUF из любого HF-репозитория" },
+      { title: "Локальный путь", value: "local-path", description: "использовать GGUF, уже лежащий на диске" },
     ]);
     if (!choice) return;
     if (choice === "custom-hf") {
-      const repo = await prompt("HF repo", "owner/model");
-      const file = await prompt("GGUF file", "model.gguf");
+      const repo = await prompt("HF-репозиторий", "owner/model");
+      const file = await prompt("GGUF-файл", "model.gguf");
       if (!repo || !file) return;
       next = { ...current, engineModel: { kind: "hf", repo, file } };
     } else if (choice === "local-path") {
-      const pathValue = await prompt("Local GGUF path", "");
+      const pathValue = await prompt("Путь к локальному GGUF", "");
       if (!pathValue) return;
       next = { ...current, engineModel: { kind: "path", path: pathValue } };
     } else {
       next = { ...current, engineModel: { kind: "preset", presetId: choice } };
     }
   } else if (param === "enginePort") {
-    const raw = await prompt("Engine port", String(current.enginePort));
+    const raw = await prompt("Порт движка", String(current.enginePort));
     if (raw === undefined) return;
     const port = Number(raw);
     if (!Number.isFinite(port) || port <= 0) return;
     next = { ...current, enginePort: port };
   } else if (param === "engineContextSize") {
-    const raw = await prompt("Engine context size", String(current.engineContextSize));
+    const raw = await prompt("Размер контекста движка", String(current.engineContextSize));
     if (raw === undefined) return;
     const size = Number(raw);
     if (!Number.isFinite(size) || size <= 0) return;
@@ -317,7 +322,7 @@ async function openSettingsMenu(ctx: Context): Promise<void> {
   }
 
   saveSettings(next);
-  await ctx.ui.dialog.alert({ title: "Saved", message: "Restart OpenCode to apply." });
+  await ctx.ui.dialog.alert({ title: "Сохранено", message: "Перезапустите OpenCode, чтобы применить." });
 }
 
 export default Plugin.define({
@@ -368,8 +373,8 @@ export default Plugin.define({
       commands: [
         {
           id: "auto-mode.settings",
-          title: "Auto-mode settings",
-          group: "Auto-mode",
+          title: "Настройки авто-режима",
+          group: "Авто-режим",
           palette: true,
           run: () => {
             void openSettingsMenu(ctx);
@@ -377,17 +382,17 @@ export default Plugin.define({
         },
         {
           id: "auto-mode.toggleMode",
-          title: "Auto-mode: toggle mode",
-          description: "Flip the current session between auto and read-only",
-          group: "Auto-mode",
+          title: "Авто-режим: переключить режим",
+          description: "Переключает текущую сессию между авто и только чтение",
+          group: "Авто-режим",
           palette: true,
           run: async () => {
             const sessionID = currentSessionID();
             if (!sessionID) {
               ctx.ui.toast.show({
                 variant: "warning",
-                title: "Auto-mode",
-                message: "Open a session to toggle its mode",
+                title: "Авто-режим",
+                message: "Откройте сессию, чтобы переключить её режим",
                 duration: 4000,
               });
               return;
@@ -402,15 +407,15 @@ export default Plugin.define({
               setModeInfo({ sessionID, mode });
               ctx.ui.toast.show({
                 variant: "success",
-                title: "Auto-mode",
-                message: `Session mode: ${mode}`,
+                title: "Авто-режим",
+                message: `Режим сессии: ${modeLabel(mode)}`,
                 duration: 4000,
               });
             } catch (err) {
               ctx.ui.toast.show({
                 variant: "warning",
-                title: "Auto-mode",
-                message: `Mode toggle failed: ${err instanceof Error ? err.message : String(err)}`,
+                title: "Авто-режим",
+                message: `Не удалось переключить режим: ${err instanceof Error ? err.message : String(err)}`,
                 duration: 4000,
               });
             }
@@ -602,8 +607,8 @@ export default Plugin.define({
         const message = err instanceof Error ? err.message : String(err);
         ctx.ui.toast.show({
           variant: "error",
-          title: "Auto-mode",
-          message: `Failed to reply: ${message}`,
+          title: "Авто-режим",
+          message: `Не удалось ответить: ${message}`,
           duration: 4000,
         });
       }
@@ -640,7 +645,7 @@ export default Plugin.define({
         return (
           <Show when={show}>
             <text fg={info?.mode === "read-only" ? ctx.theme.text.feedback.warning.base : ctx.theme.text.muted}>
-              {` auto-mode: ${info?.mode ?? ""} `}
+              {` авто-режим: ${info ? modeLabel(info.mode) : ""} `}
             </text>
           </Show>
         );

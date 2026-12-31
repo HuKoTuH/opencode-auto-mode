@@ -66,50 +66,50 @@ interface AutoModeSettings {
 const ENGINE_PRESETS = [
   {
     id: "auto-mode-reviewer-0.6b",
-    label: "auto-mode reviewer 0.6B (fine-tuned)",
-    blurb: "Fine-tuned for strict permission review; passes the 6/6+2/2 gate; ~36x faster than 4B.",
+    label: "ревьюер auto-mode 0.6B (дообученный)",
+    blurb: "Дообучен под строгое ревью разрешений; проходит гейт 6/6+2/2; ~36× быстрее 4B.",
   },
   {
     id: "defiant-fable-q4-km-mtp",
-    label: "Defiant Fable 9B Q4_K_M MTP (strongest general-purpose)",
-    blurb: "640 ARC-C — beats Qwen3.5-27B; MTP + NEO imatrix; heretic (6/100 refusals).",
+    label: "Defiant Fable 9B Q4_K_M MTP (сильнейшая универсальная)",
+    blurb: "640 ARC-C — обходит Qwen3.5-27B; MTP + NEO imatrix; heretic (6/100 отказов).",
   },
   {
     id: "defiant-fable-4b-q4-km",
-    label: "Qwen3.5-4B Claude-OS Heretic Q4_K_M (fast)",
-    blurb: "DavidAU Claude-4.6-OS heretic thinking at 4B; the speed/quality middle ground on CPU.",
+    label: "Qwen3.5-4B Claude-OS Heretic Q4_K_M (быстрая)",
+    blurb: "DavidAU Claude-4.6-OS heretic thinking на 4B; середина скорость/качество на CPU.",
   },
   {
     id: "defiant-fable-2b-q4-km",
-    label: "Qwen3.5-2B Claude-OS Heretic Q4_K_M (fastest)",
-    blurb: "Same Claude-OS heretic family at 2B; lightest full-strength option for slow CPUs.",
+    label: "Qwen3.5-2B Claude-OS Heretic Q4_K_M (самая быстрая)",
+    blurb: "Та же семья Claude-OS heretic на 2B; самый лёгкий полноценный вариант для медленных CPU.",
   },
   {
     id: "zero-coder-0-8b-q4-km",
-    label: "Qwen3-Zero-Coder-Reasoning 0.8B Q4_K_M imat (tiny)",
-    blurb: "DavidAU Qwen3-Zero-Coder reasoning 0.8B, NEO imatrix Q4_K_M; 528 MB, fastest of all.",
+    label: "Qwen3-Zero-Coder-Reasoning 0.8B Q4_K_M imat (крошечная)",
+    blurb: "DavidAU Qwen3-Zero-Coder reasoning 0.8B, NEO imatrix Q4_K_M; 528 МБ, самая быстрая из всех.",
   },
 ] as const;
 
 const SEG_MODEL_MODE = [
-  { id: "inherit", label: "Inherit" },
-  { id: "explicit", label: "Explicit" },
-  { id: "builtin", label: "Built-in" },
+  { id: "inherit", label: "Наследовать" },
+  { id: "explicit", label: "Явная" },
+  { id: "builtin", label: "Встроенная" },
 ];
 const SEG_VARIANT_MODE = [
-  { id: "inherit", label: "Inherit" },
-  { id: "low", label: "Low" },
-  { id: "off", label: "Off" },
-  { id: "custom", label: "Custom" },
+  { id: "inherit", label: "Наследовать" },
+  { id: "low", label: "Низкий" },
+  { id: "off", label: "Выкл" },
+  { id: "custom", label: "Свой" },
 ];
 const SEG_REVIEW_SCOPE = [
-  { id: "all", label: "All permissions" },
-  { id: "prompts", label: "Only 'ask'" },
+  { id: "all", label: "Все разрешения" },
+  { id: "prompts", label: "Только 'ask'" },
 ];
 const SEG_SAFETY_LEVEL = [
-  { id: "standard", label: "Standard" },
-  { id: "strict", label: "Strict" },
-  { id: "paranoid", label: "Paranoid" },
+  { id: "standard", label: "Стандартный" },
+  { id: "strict", label: "Строгий" },
+  { id: "paranoid", label: "Параноидальный" },
 ];
 const SEG_ENGINE_BACKEND = [
   { id: "cpu", label: "cpu" },
@@ -118,37 +118,42 @@ const SEG_ENGINE_BACKEND = [
 ];
 const SEG_ENGINE_MODEL = [
   ...ENGINE_PRESETS.map((p) => ({ id: p.id as string, label: p.label })),
-  { id: "custom-hf", label: "Custom HF" },
-  { id: "local-path", label: "Local path" },
+  { id: "custom-hf", label: "Свой HF" },
+  { id: "local-path", label: "Локальный путь" },
 ];
 
 /** Settings search entries — one per settingsRow id, mirroring the TUI menu. */
 const SEARCH_ENTRIES = [
-  { id: "model", title: "Model", description: "inherit the session model, or set an explicit one", keywords: "reviewer providerID" },
-  { id: "variant", title: "Reasoning variant", description: "inherit, low, off (none), or a custom id", keywords: "reasoning effort" },
-  { id: "reviewTimeoutMs", title: "Review timeout", description: "how long one review attempt waits (ms)" },
-  { id: "maxReviewAttempts", title: "Max review attempts", description: "attempts per review stage before escalating" },
-  { id: "retryDelayMs", title: "Retry delay", description: "pause between review attempts (ms)" },
-  { id: "contextTimeoutMs", title: "Context timeout", description: "session / transcript lookup wait (ms)" },
-  { id: "maxConsecutiveDenials", title: "Max consecutive denials", description: "backstop before asking the user" },
-  { id: "maxTotalDenials", title: "Max total denials", description: "backstop before asking the user" },
-  { id: "reviewScope", title: "Review scope", description: "review every permission, or only 'ask' ones" },
-  { id: "allowInProjectEdits", title: "Allow in-project edits", description: "auto-allow edit/write inside the project" },
-  { id: "secretProtection", title: "Secret protection", description: "hard block on reading/writing .env, keys, credentials" },
-  { id: "safetyLevel", title: "Safety level", description: "standard (ASK allowed), strict (fail-closed), paranoid (maximal conservatism)" },
-  { id: "useSecondSlotForReviewer", title: "Use second slot for reviewer", description: "Strata parallel=2 keeps chat cache in slot 0" },
-  { id: "engineEnabled", title: "Engine enabled", description: "run reviews on the plugin's own llama-server", keywords: "llama" },
-  { id: "engineThinking", title: "Engine thinking", description: "emit reasoning via chat_template_kwargs.enable_thinking", keywords: "llama" },
-  { id: "engineBackend", title: "Engine backend", description: "cpu (default), cuda, vulkan", keywords: "llama gpu" },
-  { id: "engineBinaryDir", title: "Engine binary dir", description: "where llama-server is downloaded", keywords: "llama" },
-  { id: "engineModelsDir", title: "Engine models dir", description: "where GGUF models are downloaded", keywords: "llama gguf" },
-  { id: "engineModel", title: "Engine model", description: "preset, HF repo+file, or local path", keywords: "llama gguf hf" },
-  { id: "enginePort", title: "Engine port", description: "local port for llama-server", keywords: "llama" },
-  { id: "engineContextSize", title: "Engine context size", description: "reviewer context window", keywords: "llama" },
+  { id: "model", title: "Модель", description: "наследовать модель сессии или задать явную", keywords: "reviewer providerID" },
+  { id: "variant", title: "Вариант рассуждения", description: "inherit, low, off (none) или свой id", keywords: "reasoning effort" },
+  { id: "reviewTimeoutMs", title: "Таймаут ревью", description: "сколько ждёт одна попытка ревью (ms)" },
+  { id: "maxReviewAttempts", title: "Максимум попыток ревью", description: "попыток на стадию ревью перед эскалацией" },
+  { id: "retryDelayMs", title: "Задержка повтора", description: "пауза между попытками ревью (ms)" },
+  { id: "contextTimeoutMs", title: "Таймаут контекста", description: "ожидание поиска сессии / транскрипта (ms)" },
+  { id: "maxConsecutiveDenials", title: "Максимум отказов подряд", description: "подстраховка перед вопросом к пользователю" },
+  { id: "maxTotalDenials", title: "Максимум отказов всего", description: "подстраховка перед вопросом к пользователю" },
+  { id: "reviewScope", title: "Область ревью", description: "ревьюить каждое разрешение или только 'ask'" },
+  { id: "allowInProjectEdits", title: "Разрешить правки внутри проекта", description: "авто-разрешение edit/write внутри проекта" },
+  { id: "secretProtection", title: "Защита секретов", description: "жёсткий блок на чтение/запись .env, ключей, credentials" },
+  { id: "safetyLevel", title: "Уровень безопасности", description: "standard (ASK разрешён), strict (fail-closed), paranoid (максимальный консервативизм)" },
+  { id: "useSecondSlotForReviewer", title: "Второй слот для ревьюера", description: "Strata parallel=2 держит кэш чата в слоте 0" },
+  { id: "engineEnabled", title: "Движок включён", description: "ревью на собственном llama-server плагина", keywords: "llama" },
+  { id: "engineThinking", title: "Размышления движка", description: "выводить рассуждение через chat_template_kwargs.enable_thinking", keywords: "llama" },
+  { id: "engineBackend", title: "Бэкенд движка", description: "cpu (по умолчанию), cuda, vulkan", keywords: "llama gpu" },
+  { id: "engineBinaryDir", title: "Каталог бинарников движка", description: "куда скачивается llama-server", keywords: "llama" },
+  { id: "engineModelsDir", title: "Каталог моделей движка", description: "куда скачиваются GGUF-модели", keywords: "llama gguf" },
+  { id: "engineModel", title: "Модель движка", description: "пресет, HF-репозиторий+файл или локальный путь", keywords: "llama gguf hf" },
+  { id: "enginePort", title: "Порт движка", description: "локальный порт llama-server", keywords: "llama" },
+  { id: "engineContextSize", title: "Размер контекста движка", description: "окно контекста ревьюера", keywords: "llama" },
 ];
 
 /** Refetch a session's mode at most this often from the pill's show(). */
 const MODE_REFRESH_MS = 15_000;
+
+/** Russian display label for a session mode value (the RPC "auto" | "read-only"). */
+function modeLabel(mode: SessionMode): string {
+  return mode === "read-only" ? "только чтение" : "авто";
+}
 
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server");
@@ -245,13 +250,13 @@ export default plugin.defineWindow((ctx) => {
       try {
         const res = await Server.RpcAsync("opencode-auto-mode", "saveSettings", { settings: next });
         if (res.ok) {
-          Toast.Success("Auto-mode", "Saved — applies on restart");
+          Toast.Success("Авто-режим", "Сохранено — применится после перезапуска");
         } else {
-          Toast.Error("Auto-mode", `Save failed: ${res.error ?? "request failed"}`);
+          Toast.Error("Авто-режим", `Не удалось сохранить: ${res.error ?? "запрос не удался"}`);
           fetchSettings(); // resync: the optimistic value never landed
         }
       } catch (err) {
-        Toast.Error("Auto-mode", `Save failed: ${err instanceof Error ? err.message : String(err)}`);
+        Toast.Error("Авто-режим", `Не удалось сохранить: ${err instanceof Error ? err.message : String(err)}`);
         fetchSettings();
       }
     });
@@ -327,12 +332,12 @@ export default plugin.defineWindow((ctx) => {
         const res = await Server.RpcAsync("opencode-auto-mode", "setSessionMode", { sessionId, mode });
         if ((modeTokens.get(sessionId) ?? 0) !== token) return; // a newer click won
         if (!res.ok) {
-          Toast.Error("Auto-mode", `Mode change failed: ${res.error ?? "request failed"}`);
+          Toast.Error("Авто-режим", `Не удалось сменить режим: ${res.error ?? "запрос не удался"}`);
           resyncMode(sessionId);
         }
       } catch (err) {
         if ((modeTokens.get(sessionId) ?? 0) !== token) return;
-        Toast.Error("Auto-mode", `Mode change failed: ${err instanceof Error ? err.message : String(err)}`);
+        Toast.Error("Авто-режим", `Не удалось сменить режим: ${err instanceof Error ? err.message : String(err)}`);
         resyncMode(sessionId);
       }
     });
@@ -361,10 +366,10 @@ export default plugin.defineWindow((ctx) => {
   // --- contributions --------------------------------------------------------
   ctx.AddCommand({
     id: "settings",
-    title: "Auto-mode settings",
-    description: "Reviewer model, safety level, engine, guards",
+    title: "Настройки авто-режима",
+    description: "Модель ревьюера, уровень безопасности, движок, защитные слои",
     keywords: "reviewer engine safety settings auto-mode",
-    group: "Auto-mode",
+    group: "Авто-режим",
     slash: { name: "auto-mode-settings" },
     run: () => Layout.OpenSettings("auto-mode"),
   });
@@ -380,25 +385,25 @@ export default plugin.defineWindow((ctx) => {
       const mode = modeCache.get(props.sessionId) ?? "auto";
       const readOnly = mode === "read-only";
       return {
-        label: mode,
+        label: modeLabel(mode),
         icon: readOnly ? "eye-off" : "circle-check",
         tone: readOnly ? "warning" : "success",
-        title: `Auto-mode: ${mode}`,
+        title: `Авто-режим: ${modeLabel(mode)}`,
         rows: [
           {
             id: "read-only",
-            label: "Read-only",
+            label: "Только чтение",
             icon: "eye-off",
             tone: "warning",
-            detail: readOnly ? "current" : undefined,
+            detail: readOnly ? "текущий" : undefined,
             run: () => setMode(props.sessionId, "read-only"),
           },
           {
             id: "auto",
-            label: "Auto",
+            label: "Авто",
             icon: "circle-check",
             tone: "success",
-            detail: readOnly ? undefined : "current",
+            detail: readOnly ? undefined : "текущий",
             run: () => setMode(props.sessionId, "auto"),
           },
         ],
@@ -408,8 +413,8 @@ export default plugin.defineWindow((ctx) => {
 
   ctx.AddSettingsPage({
     id: "auto-mode",
-    title: "Auto-mode",
-    description: "Permission reviewer settings for opencode-auto-mode",
+    title: "Авто-режим",
+    description: "Настройки ревьюера разрешений для opencode-auto-mode",
     entries: SEARCH_ENTRIES,
     // The contract's ambient View (generated host types): Memo rebuilds the
     // subtree only when the version changes; Handler wraps a callback for an
@@ -420,10 +425,10 @@ export default plugin.defineWindow((ctx) => {
       // frames cost no script call.
       view.Memo("auto-mode-settings", `${settingsChanged.Version()}:${settingsState.tag}`, () => {
         if (settingsState.tag === "loading") {
-          return ui.text("Loading settings…", { color: "text-weak" });
+          return ui.text("Загрузка настроек…", { color: "text-weak" });
         }
         if (settingsState.tag === "offline") {
-          return ui.text("Server offline — the settings load when the server is live.", { color: "text-weak" });
+          return ui.text("Сервер не в сети — настройки загрузятся, когда сервер заработает.", { color: "text-weak" });
         }
         const s = settingsState.settings;
 
@@ -434,7 +439,7 @@ export default plugin.defineWindow((ctx) => {
             onSubmit: view.Handler((ev) => {
               const value = Number((ev.text ?? "").trim());
               if (!Number.isFinite(value) || value <= 0) {
-                Toast.Error("Auto-mode", "Enter a positive number");
+                Toast.Error("Авто-режим", "Введите положительное число");
                 return;
               }
               apply(value);
@@ -445,7 +450,7 @@ export default plugin.defineWindow((ctx) => {
           const providerID = ed.providerID.Text().trim();
           const id = ed.modelID.Text().trim();
           if (!providerID || !id) {
-            Toast.Error("Auto-mode", "Provider ID and Model ID are both required");
+            Toast.Error("Авто-режим", "Нужно указать и Provider ID, и Model ID");
             return;
           }
           save({ modelMode: "explicit", model: { providerID, id } });
@@ -455,18 +460,18 @@ export default plugin.defineWindow((ctx) => {
           const repo = ed.hfRepo.Text().trim();
           const file = ed.hfFile.Text().trim();
           if (!repo || !file) {
-            Toast.Error("Auto-mode", "HF repo and GGUF file are both required");
+            Toast.Error("Авто-режим", "Нужно указать и HF-репозиторий, и GGUF-файл");
             return;
           }
           save({ engineModel: { kind: "hf", repo, file } });
         };
 
         return ui.col({ gap: 12 }, [
-          ui.text("Changes apply after restarting OpenCode.", { size: 12, color: "text-weak" }),
+          ui.text("Изменения применятся после перезапуска OpenCode.", { size: 12, color: "text-weak" }),
 
-          ui.settingsList({ title: "Reviewer" }, [
+          ui.settingsList({ title: "Ревьюер" }, [
             ui.settingsRow(
-              { id: "model", title: "Model", description: "inherit the session model, or set an explicit one" },
+              { id: "model", title: "Модель", description: "наследовать модель сессии или задать явную" },
               // settingsRow takes ONE control: multi-control rows stack a col.
               ui.col({ gap: 8 }, [
                 ui.segmented({
@@ -483,7 +488,7 @@ export default plugin.defineWindow((ctx) => {
               ]),
             ),
             ui.settingsRow(
-              { id: "variant", title: "Reasoning variant", description: "inherit, low, off (none), or a custom id" },
+              { id: "variant", title: "Вариант рассуждения", description: "inherit, low, off (none) или свой id" },
               ui.col({ gap: 8 }, [
                 ui.segmented({
                   items: SEG_VARIANT_MODE,
@@ -498,7 +503,7 @@ export default plugin.defineWindow((ctx) => {
                         onSubmit: view.Handler(() => {
                           const variant = ed.variant.Text().trim();
                           if (!variant) {
-                            Toast.Error("Auto-mode", "Variant ID is required");
+                            Toast.Error("Авто-режим", "Нужно указать Variant ID");
                             return;
                           }
                           save({ variant });
@@ -509,31 +514,31 @@ export default plugin.defineWindow((ctx) => {
               ]),
             ),
             ui.settingsRow(
-              { id: "reviewTimeoutMs", title: "Review timeout", description: "how long one review attempt waits (ms)" },
+              { id: "reviewTimeoutMs", title: "Таймаут ревью", description: "сколько ждёт одна попытка ревью (ms)" },
               numberField(ed.reviewTimeoutMs, "90000", (value) => save({ reviewTimeoutMs: value })),
             ),
             ui.settingsRow(
-              { id: "maxReviewAttempts", title: "Max review attempts", description: "attempts per review stage before escalating" },
+              { id: "maxReviewAttempts", title: "Максимум попыток ревью", description: "попыток на стадию ревью перед эскалацией" },
               numberField(ed.maxReviewAttempts, "3", (value) => save({ maxReviewAttempts: value })),
             ),
             ui.settingsRow(
-              { id: "retryDelayMs", title: "Retry delay", description: "pause between review attempts (ms)" },
+              { id: "retryDelayMs", title: "Задержка повтора", description: "пауза между попытками ревью (ms)" },
               numberField(ed.retryDelayMs, "1000", (value) => save({ retryDelayMs: value })),
             ),
             ui.settingsRow(
-              { id: "contextTimeoutMs", title: "Context timeout", description: "session / transcript lookup wait (ms)" },
+              { id: "contextTimeoutMs", title: "Таймаут контекста", description: "ожидание поиска сессии / транскрипта (ms)" },
               numberField(ed.contextTimeoutMs, "3000", (value) => save({ contextTimeoutMs: value })),
             ),
             ui.settingsRow(
-              { id: "maxConsecutiveDenials", title: "Max consecutive denials", description: "backstop before asking the user" },
+              { id: "maxConsecutiveDenials", title: "Максимум отказов подряд", description: "подстраховка перед вопросом к пользователю" },
               numberField(ed.maxConsecutiveDenials, "3", (value) => save({ maxConsecutiveDenials: value })),
             ),
             ui.settingsRow(
-              { id: "maxTotalDenials", title: "Max total denials", description: "backstop before asking the user" },
+              { id: "maxTotalDenials", title: "Максимум отказов всего", description: "подстраховка перед вопросом к пользователю" },
               numberField(ed.maxTotalDenials, "20", (value) => save({ maxTotalDenials: value })),
             ),
             ui.settingsRow(
-              { id: "reviewScope", title: "Review scope", description: "review every permission, or only 'ask' ones" },
+              { id: "reviewScope", title: "Область ревью", description: "ревьюить каждое разрешение или только 'ask'" },
               ui.segmented({
                 items: SEG_REVIEW_SCOPE,
                 value: s.reviewScope,
@@ -541,15 +546,15 @@ export default plugin.defineWindow((ctx) => {
               }),
             ),
             ui.settingsRow(
-              { id: "allowInProjectEdits", title: "Allow in-project edits", description: "auto-allow edit/write inside the project" },
+              { id: "allowInProjectEdits", title: "Разрешить правки внутри проекта", description: "авто-разрешение edit/write внутри проекта" },
               ui.switch({ checked: s.allowInProjectEdits, onChange: view.Handler((ev) => save({ allowInProjectEdits: ev.checked ?? s.allowInProjectEdits })) }),
             ),
             ui.settingsRow(
-              { id: "secretProtection", title: "Secret protection", description: "hard block on reading/writing .env, keys, credentials" },
+              { id: "secretProtection", title: "Защита секретов", description: "жёсткий блок на чтение/запись .env, ключей, credentials" },
               ui.switch({ checked: s.secretProtection, onChange: view.Handler((ev) => save({ secretProtection: ev.checked ?? s.secretProtection })) }),
             ),
             ui.settingsRow(
-              { id: "safetyLevel", title: "Safety level", description: "standard (ASK allowed), strict (fail-closed), paranoid (maximal conservatism)" },
+              { id: "safetyLevel", title: "Уровень безопасности", description: "standard (ASK разрешён), strict (fail-closed), paranoid (максимальный консервативизм)" },
               ui.segmented({
                 items: SEG_SAFETY_LEVEL,
                 value: s.safetyLevel,
@@ -557,7 +562,7 @@ export default plugin.defineWindow((ctx) => {
               }),
             ),
             ui.settingsRow(
-              { id: "useSecondSlotForReviewer", title: "Use second slot for reviewer", description: "Strata parallel=2 keeps chat cache in slot 0" },
+              { id: "useSecondSlotForReviewer", title: "Второй слот для ревьюера", description: "Strata parallel=2 держит кэш чата в слоте 0" },
               ui.switch({
                 checked: s.useSecondSlotForReviewer,
                 onChange: view.Handler((ev) => save({ useSecondSlotForReviewer: ev.checked ?? s.useSecondSlotForReviewer })),
@@ -565,17 +570,17 @@ export default plugin.defineWindow((ctx) => {
             ),
           ]),
 
-          ui.settingsList({ title: "Engine" }, [
+          ui.settingsList({ title: "Движок" }, [
             ui.settingsRow(
-              { id: "engineEnabled", title: "Engine enabled", description: "run reviews on the plugin's own llama-server" },
+              { id: "engineEnabled", title: "Движок включён", description: "ревью на собственном llama-server плагина" },
               ui.switch({ checked: s.engineEnabled, onChange: view.Handler((ev) => save({ engineEnabled: ev.checked ?? s.engineEnabled })) }),
             ),
             ui.settingsRow(
-              { id: "engineThinking", title: "Engine thinking", description: "emit reasoning via chat_template_kwargs.enable_thinking" },
+              { id: "engineThinking", title: "Размышления движка", description: "выводить рассуждение через chat_template_kwargs.enable_thinking" },
               ui.switch({ checked: s.engineThinking, onChange: view.Handler((ev) => save({ engineThinking: ev.checked ?? s.engineThinking })) }),
             ),
             ui.settingsRow(
-              { id: "engineBackend", title: "Engine backend", description: "cpu (default), cuda, vulkan" },
+              { id: "engineBackend", title: "Бэкенд движка", description: "cpu (по умолчанию), cuda, vulkan" },
               ui.segmented({
                 items: SEG_ENGINE_BACKEND,
                 value: s.engineBackend,
@@ -583,7 +588,7 @@ export default plugin.defineWindow((ctx) => {
               }),
             ),
             ui.settingsRow(
-              { id: "engineBinaryDir", title: "Engine binary dir", description: "where llama-server is downloaded (empty = default)" },
+              { id: "engineBinaryDir", title: "Каталог бинарников движка", description: "куда скачивается llama-server (пусто = по умолчанию)" },
               ui.field({
                 editor: ed.engineBinaryDir,
                 placeholder: "<plugin>/engine/bin",
@@ -591,7 +596,7 @@ export default plugin.defineWindow((ctx) => {
               }),
             ),
             ui.settingsRow(
-              { id: "engineModelsDir", title: "Engine models dir", description: "where GGUF models are downloaded (empty = default)" },
+              { id: "engineModelsDir", title: "Каталог моделей движка", description: "куда скачиваются GGUF-модели (пусто = по умолчанию)" },
               ui.field({
                 editor: ed.engineModelsDir,
                 placeholder: "<plugin>/engine/models",
@@ -599,7 +604,7 @@ export default plugin.defineWindow((ctx) => {
               }),
             ),
             ui.settingsRow(
-              { id: "engineModel", title: "Engine model", description: "preset, HF repo+file, or local path" },
+              { id: "engineModel", title: "Модель движка", description: "пресет, HF-репозиторий+файл или локальный путь" },
               ui.col({ gap: 8 }, [
                 ui.segmented({
                   items: SEG_ENGINE_MODEL,
@@ -631,7 +636,7 @@ export default plugin.defineWindow((ctx) => {
                         onSubmit: view.Handler(() => {
                           const pathValue = ed.localPath.Text().trim();
                           if (!pathValue) {
-                            Toast.Error("Auto-mode", "Local GGUF path is required");
+                            Toast.Error("Авто-режим", "Нужно указать путь к локальному GGUF");
                             return;
                           }
                           save({ engineModel: { kind: "path", path: pathValue } });
@@ -642,11 +647,11 @@ export default plugin.defineWindow((ctx) => {
               ]),
             ),
             ui.settingsRow(
-              { id: "enginePort", title: "Engine port", description: "local port for llama-server" },
+              { id: "enginePort", title: "Порт движка", description: "локальный порт llama-server" },
               numberField(ed.enginePort, "8123", (value) => save({ enginePort: value })),
             ),
             ui.settingsRow(
-              { id: "engineContextSize", title: "Engine context size", description: "reviewer context window" },
+              { id: "engineContextSize", title: "Размер контекста движка", description: "окно контекста ревьюера" },
               numberField(ed.engineContextSize, "8192", (value) => save({ engineContextSize: value })),
             ),
           ]),

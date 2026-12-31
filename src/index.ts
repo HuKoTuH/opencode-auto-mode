@@ -516,7 +516,7 @@ async function reviewWithLLM(
       const { system, user } = buildEngineReviewPrompt(req, deps.policy, settings.safetyLevel);
       const result = await attemptReview(ctx, user, deps.reviewerModel, log, system);
       if (!result) {
-        return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log, {
+        return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, {
           reviewer: engineReviewerLabel(),
           mode: deps.readOnly ? "read-only" : "auto",
           projectDir,
@@ -546,7 +546,7 @@ async function reviewWithLLM(
     ...(deps.file !== undefined ? { file: deps.file } : {}),
   };
   const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy, settings.safetyLevel), deps.reviewerModel, log);
-  if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log, hostContext);
+  if (!stage1) return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, hostContext);
 
   const triage = parseStage1(stage1.text);
   log.logJSON("stage1 triage", { triage, text: stage1.text.slice(0, 80) });
@@ -560,7 +560,7 @@ async function reviewWithLLM(
   }
 
   const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy, settings.safetyLevel), deps.reviewerModel, log);
-  if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log, hostContext);
+  if (!result) return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, hostContext);
 
   log.logJSON("reviewer response", result);
   applyReviewVerdict(event, reviewID, parseDecision(result.text), log, hostContext);
@@ -823,6 +823,18 @@ export function applyReviewVerdict(
 }
 
 /**
+ * Russian plural for the backstop message's action count: 1 действие,
+ * 2-4 действия, 5+ действий (and the 11-14 exception).
+ */
+function actionsPlural(count: number): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return "действие";
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "действия";
+  return "действий";
+}
+
+/**
  * The shared denial path: count it, then either deny (with the anti-bypass
  * suffix) or escalate to the user via the backstop. deny() OWNS the counter
  * — a SINGLE increment per denial, one counting rule for every path (the
@@ -840,7 +852,7 @@ function deny(event: Evaluation, reviewID: string, reason: string, log: ReturnTy
   if (counts.consecutive >= MAX_CONSECUTIVE_DENIALS || counts.total >= MAX_TOTAL_DENIALS) {
     counts.consecutive = 0;
     const message =
-      `auto-mode blocked ${counts.total} actions in this session (backstop) — please decide yourself. Last block: ${reason}`;
+      `Авто-режим заблокировал ${counts.total} ${actionsPlural(counts.total)} в этой сессии (подстраховка) — решите сами. Последний блок: ${reason}`;
     recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "ask", reason: message, at: Date.now() });
     event.effect = "ask";
     event.message = message;
