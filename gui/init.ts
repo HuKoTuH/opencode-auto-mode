@@ -213,6 +213,19 @@ export default plugin.defineWindow((ctx) => {
   let settingsState: SettingsState = { tag: "loading" };
   let settingsAttempt = 0;
 
+  /**
+   * The workspace directory the last pill render reported (show() props),
+   * used as the RPC's location scope (ServerRequestOptions.directory, since
+   * 1.15). The server rpc route resolves the plugin instance PER LOCATION;
+   * the SDK client always sends it, and without it the route answered
+   * 200-but-unreadable — the "HTTP 200" offline bug. The settings pane
+   * shares the session window, so the pill's render feeds this.
+   */
+  let lastKnownDirectory: string | undefined;
+  function rpcScope(): { directory: string } | undefined {
+    return lastKnownDirectory ? { directory: lastKnownDirectory } : undefined;
+  }
+
   // One editor per text/number field (host-owned; the n-th editor a setup
   // creates is the same field after a hot reload). Filled from the loaded
   // settings by syncEditors; submits read the editors, not the event text.
@@ -272,16 +285,20 @@ export default plugin.defineWindow((ctx) => {
       for (let i = 0; i < 6; i++) {
         if (settingsAttempt !== attempt) return; // a newer load won
         try {
-          const res = await Server.RpcAsync("opencode-auto-mode", "getSettings", {});
+          const res = await Server.RpcAsync("opencode-auto-mode", "getSettings", {}, rpcScope());
           if (settingsAttempt !== attempt) return;
-          if (res.ok && res.json?.settings) {
-            const settings = res.json.settings as AutoModeSettings;
+          const payload = res.json as
+            | { settings?: AutoModeSettings; result?: { settings?: AutoModeSettings }; output?: { settings?: AutoModeSettings } }
+            | undefined;
+          const settings = payload?.settings ?? payload?.result?.settings ?? payload?.output?.settings;
+          if (res.ok && settings) {
             settingsState = { tag: "ready", settings };
             syncEditors(settings);
             settingsChanged.Fire();
             return;
           }
-          lastError = res.error ?? `HTTP ${res.status}`;
+          lastError = res.error
+            ?? `HTTP ${res.status}${res.text ? `: ${res.text.slice(0, 140)}` : " (empty body)"}`;
         } catch (err) {
           lastError = err instanceof Error ? err.message : String(err);
         }
@@ -345,12 +362,13 @@ export default plugin.defineWindow((ctx) => {
     modeTokens.set(sessionId, token);
     task.spawn(async () => {
       try {
-        const res = await Server.RpcAsync("opencode-auto-mode", "getSessionMode", { sessionId });
+        const res = await Server.RpcAsync("opencode-auto-mode", "getSessionMode", { sessionId }, rpcScope());
         modeFetchedAt.set(sessionId, Date.now());
         if ((modeTokens.get(sessionId) ?? 0) !== token) return; // a newer toggle won
         if (!res.ok) return;
-        const raw = res.json?.mode;
-        const mode: SessionMode = (["auto", "read-only", "all-edits", "full-access"] as string[]).includes(raw)
+        const payload = res.json as { mode?: SessionMode; result?: { mode?: SessionMode } } | undefined;
+        const raw = payload?.mode ?? payload?.result?.mode;
+        const mode: SessionMode = (["auto", "read-only", "all-edits", "full-access"] as string[]).includes(raw ?? "")
           ? (raw as SessionMode)
           : "auto";
         if (modeCache.get(sessionId) !== mode) {
@@ -390,7 +408,7 @@ export default plugin.defineWindow((ctx) => {
     const prev = (modeSets.get(sessionId) ?? Promise.resolve()).catch(() => {});
     const run: Promise<void> = prev.then(async () => {
       try {
-        const res = await Server.RpcAsync("opencode-auto-mode", "setSessionMode", { sessionId, mode });
+        const res = await Server.RpcAsync("opencode-auto-mode", "setSessionMode", { sessionId, mode }, rpcScope());
         if ((modeTokens.get(sessionId) ?? 0) !== token) return; // a newer click won
         if (!res.ok) {
           Toast.Error("Авто-режим", `Не удалось сменить режим: ${res.error ?? "запрос не удался"}`);
@@ -442,6 +460,8 @@ export default plugin.defineWindow((ctx) => {
       // show must be synchronous: render the cached mode ("auto" until the
       // first fetch lands) and kick the fetch from here. The throttled refetch
       // also picks up mode flips made in the TUI within MODE_REFRESH_MS.
+      // The session's directory doubles as the RPC location scope below.
+      lastKnownDirectory = props.directory;
       fetchMode(props.sessionId);
       const mode = modeCache.get(props.sessionId) ?? "auto";
       const meta = MODE_META[mode];
