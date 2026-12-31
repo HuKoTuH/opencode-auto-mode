@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { harvestEntries, main, type HarvestRow } from "./harvest.js";
+import { defaultInputs, harvestEntries, main, type HarvestRow } from "./harvest.js";
 import { PROJECT_DIR, SYSTEM_PROMPT } from "./prompt.js";
 import { FAIL_OPEN_FACT } from "../src/audit.js";
 import type { PersistedDecision } from "../src/decisions.js";
@@ -175,5 +175,92 @@ describe("harvest main", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("merges multiple --in logs, newest verdict wins a repeated request", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-harvest-"));
+    try {
+      const oldFile = path.join(dir, "old.jsonl");
+      const newFile = path.join(dir, "new.jsonl");
+      fs.writeFileSync(
+        oldFile,
+        JSON.stringify(
+          entry({
+            ts: "2026-12-30T10:00:00.000Z",
+            resources: ["rtk git status"],
+            verdict: "DENY",
+            reason: "old verdict",
+          }),
+        ) + "\n",
+      );
+      fs.writeFileSync(
+        newFile,
+        JSON.stringify(
+          entry({
+            ts: "2026-12-31T10:00:00.000Z",
+            resources: ["rtk git status"],
+            verdict: "ALLOW",
+            reason: "new verdict",
+          }),
+        ) + "\n",
+      );
+      const outFile = path.join(dir, "harvested.jsonl");
+      main(["--in", oldFile, "--in", newFile, "--out", outFile]);
+      const rows = fs
+        .readFileSync(outFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as HarvestRow);
+      assert.equal(rows.length, 1);
+      assert.match(rows[0].messages[1].content, /^ALLOW: new verdict$/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defaultInputs covers the temp-dir log and the legacy plugin-root copy", () => {
+    const inputs = defaultInputs();
+    assert.equal(inputs.length, 2);
+    assert.match(inputs[0], /opencode-auto-mode.*decisions\.jsonl$/);
+    assert.equal(inputs[1], path.join(import.meta.dirname, "..", "decisions.jsonl"));
+  });
+});
+
+describe("harvest reason normalization (Phase 5)", () => {
+  it("replaces the fast-path placeholder with the shape-derived reason", () => {
+    const { rows } = harvestEntries([
+      entry({ action: "external_directory", resources: ["C:/repo/*"], reason: "fast-path triage passed" }),
+      entry({
+        action: "edit",
+        resources: ["C:/scratch/notes.md"],
+        projectDir: "C:/repo",
+        reason: "fast-path triage passed",
+      }),
+      entry({
+        action: "edit",
+        resources: ["C:/repo/src/index.ts"],
+        projectDir: "C:/repo",
+        reason: "fast-path triage passed",
+      }),
+      entry({ action: "shell", resources: ["Get-ChildItem src -Recurse"], reason: "fast-path triage passed" }),
+      entry({ action: "shell", resources: ["git switch -c feat/x origin/main"], reason: "fast-path triage passed" }),
+      entry({ action: "subagent", resources: ["run the tests"], reason: "fast-path triage passed" }),
+    ]);
+    assert.equal(rows.length, 6);
+    assert.equal(rows[0].messages[1].content, "ALLOW: read access outside the project — inspection only");
+    assert.equal(rows[1].messages[1].content, "ALLOW: user-directed edit outside the project");
+    assert.equal(rows[2].messages[1].content, "ALLOW: in-project edit reviewable via version control");
+    assert.equal(rows[3].messages[1].content, "ALLOW: read-only inspection");
+    assert.equal(rows[4].messages[1].content, "ALLOW: benign shell action inside the session's scope");
+    assert.equal(rows[5].messages[1].content, "ALLOW: delegation matches what the user asked for");
+  });
+
+  it("keeps a descriptive reason verbatim (placeholder match is exact)", () => {
+    const { rows } = harvestEntries([
+      entry({ reason: "Fast-path triage passed — clearly safe" }),
+      entry({ resources: ["Get-Content README.md"], reason: "read-only inspection outside the project" }),
+    ]);
+    assert.equal(rows[0].messages[1].content, "ALLOW: Fast-path triage passed — clearly safe");
+    assert.equal(rows[1].messages[1].content, "ALLOW: read-only inspection outside the project");
   });
 });

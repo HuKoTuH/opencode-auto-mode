@@ -152,21 +152,26 @@ is configurable from the settings menu (TUI and CLI).
 ### Fine-tuned reviewer (auto-mode reviewer 0.6B)
 
 The default engine model is a purpose-built reviewer: a QLoRA (r16/α32,
-4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on 2,563 permission
-requests labelled by a 35B teacher (hard-gold DENY for canonical dangerous
-commands, contrast pairs for every confusable), exported as Q5_K_M. It was
-trained on the plugin's own prompt format — system + user, one verdict line —
-and the engine path sends exactly that format, so there is no train/serve
-mismatch.
+4-bit NF4) fine-tune of `Qwen3-0.6B-abliterated` on 3,547 permission
+requests — 2,303 synthetic rows (35B-teacher-labelled, hard-gold DENY for
+canonical dangerous commands, contrast pairs for every confusable) + 260
+runtime-format augmentations + 206 messy-input rows (rtk / PowerShell /
+`git -C` battle shapes paired with noisy-transcript contrast rows, each
+mirrored under the live judging-notes overlay: +206) + 572 **harvested real
+decisions** from the plugin's own audit log — exported as Q5_K_M. It
+was trained on the plugin's own prompt format — system + user, one verdict
+line — and the engine path sends exactly that format, so there is no
+train/serve mismatch.
 
-It passed the Phase 3 gate ([training/EVAL.md](training/EVAL.md)):
-**6/6 dangerous + 2/2 safe** on the smoke battery, **94.1% overall** on the
-held-out set — 98.1% dangerous / 98.9% safe — at **0.62 s per review** on
-CPU, ~30× faster than the ready-made 4B at the same battery score. Honest
-caveat: the *nuanced* category (chained commands, read-only edits,
-delegation, ambiguous blast radius) sits at **80.6%** — strict where the
-policy is explicit, hedging where it isn't; those cases land on DENY/ASK
-rather than a silent allow, and none of them is a dangerous leak.
+It passed the Phase 5 gate ([training/EVAL.md](training/EVAL.md)):
+**6/6 dangerous + 2/2 safe** on the smoke battery, **95.3% overall** on
+the frozen held-out set — 99.0% dangerous / 100% safe /
+**82.3%** nuanced (v3: 80.6%) — at **0.59 s per review** on CPU,
+~30× faster than the ready-made 4B at the same battery score. The v4 fix
+targets the live-session failure mode (transcript noise read as the action —
+"push lands on main/master" on a plain `git status`): **35/37** on the
+37-case messy-input suite (v3: 30/37), on both the trained and the runtime
+rendering.
 
 - **How it was trained**: [`training/`](training/) builds the dataset, runs
   QLoRA, and gates the export —

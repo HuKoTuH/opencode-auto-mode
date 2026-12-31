@@ -5,6 +5,5 @@ decisions.jsonl
 .opencode/auto-mode-logs/
 *.tsbuildinfo
 training/out/
-training/data/harvested.jsonl
 training/__pycache__/
 unsloth_compiled_cache/
