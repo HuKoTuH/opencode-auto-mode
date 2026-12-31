@@ -350,7 +350,7 @@ For local development, point the package field at the local checkout:
 | `src/reviewPrompt.ts` | The trained single-verdict prompt format (system + user): canonical system prompt + request renderer, shared by the engine review path and `training/` |
 | `src/reviewer.ts` | Two-stage review prompts (triage + reasoning) with intent/block policy, ALLOW/DENY/ASK parsing, and the verdict → stage-1 derivation for the engine path |
 | `src/policy.ts` | Default trust boundary, block rules, and allow exceptions (overridable via options) |
-| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle, lazy singleton (`engineEnabled`) |
+| `src/engine.ts` | Bundled llama.cpp reviewer engine: auto-download of binary + GGUF, `llama-server` lifecycle (port-probe reuse across reload bursts), lazy singleton (`engineEnabled`) |
 | `src/transcript.ts` | Minimal transcript builder: recent user messages + tool calls only (assistant prose/outputs stripped) |
 | `src/probe.ts` | Heuristic prompt-injection screen for tool outputs |
 | `src/state.ts` | Decision records under the OS temp dir (`/tmp/opencode-auto-mode/state.json` on Linux) — the channel that feeds the TUI badge during review |

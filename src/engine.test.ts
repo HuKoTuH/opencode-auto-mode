@@ -84,6 +84,8 @@ function fakeDeps(files: Record<string, string>, overrides: Partial<EngineDeps> 
     },
     log: () => {},
     spawn: () => ({ kill: () => {} }),
+    // No server on the port by default: startEngine takes the spawn path.
+    probe: async () => false,
     health: async () => {},
     ...overrides,
   };
@@ -286,6 +288,73 @@ describe("startEngine", () => {
       globalThis.fetch = originalFetch;
       handle.stop();
     }
+  });
+});
+
+describe("startEngine port-probe reuse", () => {
+  it("binds to a healthy server on the port instead of spawning — one server across warm-start bursts", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let spawns = 0;
+    let kills = 0;
+    let probes = 0;
+    const deps = fakeDeps({ "M\\m.gguf": "" }, {
+      // First warm start: nothing on the port yet. Second: the first server
+      // is up and healthy (a later instance of a reload burst).
+      probe: async () => ++probes > 1,
+      spawn: () => {
+        spawns++;
+        return { kill: () => { kills++; } };
+      },
+    });
+
+    const first = await startEngine(settings, () => {}, deps);
+    const second = await startEngine(settings, () => {}, deps);
+
+    // ONE spawn total: the second warm start reused the first server.
+    assert.equal(spawns, 1);
+    assert.notEqual(first, second);
+
+    // The reused handle posts to the SAME port...
+    const originalFetch = globalThis.fetch;
+    let url = "";
+    globalThis.fetch = (async (u: string) => {
+      url = u;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ALLOW: x" } }] }));
+    }) as typeof fetch;
+    try {
+      assert.equal(await second.chat("BLOCK?"), "ALLOW: x");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(url, "http://127.0.0.1:9999/v1/chat/completions");
+
+    // ...and its stop() is a no-op: the spawner owns the kill.
+    second.stop();
+    assert.equal(kills, 0);
+    first.stop();
+    assert.equal(kills, 1);
+  });
+
+  it("collapses overlapping warm-starts onto one spawn", async () => {
+    const settings = engineSettings({ engineEnabled: true });
+    let spawns = 0;
+    let probes = 0;
+    const deps = fakeDeps({ "M\\m.gguf": "" }, {
+      probe: async () => ++probes > 1,
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    const [a, b] = await Promise.all([
+      startEngine(settings, () => {}, deps),
+      startEngine(settings, () => {}, deps),
+    ]);
+    // One handle spawned, the other bound to it — one server, not two.
+    assert.equal(spawns, 1);
+    assert.notEqual(a, b);
+    a.stop();
+    b.stop();
   });
 });
 

@@ -803,6 +803,8 @@ describe("warmStartEngine (engine lifecycle)", () => {
       extract: async () => {},
       spawn: () => ({ kill: () => {} }),
       health: async () => {},
+      // No server on the port by default: the warm start spawns.
+      probe: async () => false,
       log: () => {},
       ...overrides,
     };

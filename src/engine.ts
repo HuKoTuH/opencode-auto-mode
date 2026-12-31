@@ -81,6 +81,10 @@ export interface EngineDeps {
   extract: (archive: string, destDir: string) => Promise<void>;
   /** Start llama-server; the handle only needs kill(). */
   spawn: (exe: string, args: string[]) => { kill(): void };
+  /** True when a llama-server already answers /health on the port within the
+   * probe window (port-probe reuse across reload bursts); false when nothing
+   * healthy answers in time. */
+  probe: (base: string) => Promise<boolean>;
   /** Resolve once llama-server answers /health; reject when it never does. */
   health: (base: string) => Promise<void>;
   log: (message: string) => void;
@@ -88,6 +92,17 @@ export interface EngineDeps {
 
 /** How long the health poll waits for the model to load (CPU can be slow). */
 const HEALTH_TIMEOUT_MS = 180_000;
+
+/**
+ * Port-probe window: how long startEngine waits for an EXISTING llama-server
+ * on the port to answer /health before spawning its own. It must outlast the
+ * first server's spawn-to-healthy (measured 1-3 s in events.log), or a reload
+ * burst (~400 ms of plugin loads) still spawns one server per load — the
+ * probe polls the port while it waits.
+ */
+const ENGINE_PROBE_TIMEOUT_MS = 5_000;
+/** Pause between probe polls inside the window. */
+const ENGINE_PROBE_POLL_MS = 250;
 
 /**
  * Spawn options for every child the engine starts (tar extract + llama-server):
@@ -126,6 +141,19 @@ export const realDeps: EngineDeps = {
     });
   },
   spawn: (exe, args) => spawn(exe, args, CHILD_SPAWN_OPTIONS),
+  probe: async (base) => {
+    const deadline = Date.now() + ENGINE_PROBE_TIMEOUT_MS;
+    while (true) {
+      try {
+        const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(ENGINE_PROBE_POLL_MS) });
+        if (res.ok) return true;
+      } catch {
+        /* nothing healthy on the port (yet) — keep probing within the window */
+      }
+      if (Date.now() > deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, ENGINE_PROBE_POLL_MS));
+    }
+  },
   health: async (base) => {
     const deadline = Date.now() + HEALTH_TIMEOUT_MS;
     while (true) {
@@ -219,19 +247,72 @@ export interface EngineHandle {
    * after bumping LLAMA_RELEASE_TAG.
    */
   chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string>;
+  /**
+   * Kill the server this handle spawned. A handle bound to a REUSED server
+   * (port-probe reuse in startEngine) has no child of its own — stop() is a
+   * no-op there; the instance that spawned the server owns the kill.
+   */
   stop(): void;
 }
 
 /**
- * Bring the engine up: make sure the binary and GGUF exist, spawn llama-server,
- * and wait until it answers /health. The returned handle posts to
- * /v1/chat/completions; stop() kills the server.
+ * The chat half of an EngineHandle: one POST to /v1/chat/completions on
+ * `base`. Shared by a spawned handle and a handle bound to a REUSED server —
+ * both post to the same port, so the request shape is identical.
+ */
+function chatOverHttp(base: string, settings: AutoModeSettings): EngineHandle["chat"] {
+  return async (prompt: string, system?: string, signal?: AbortSignal): Promise<string> => {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal,
+      body: JSON.stringify({
+        // Trained single-verdict format: system + user turns
+        // (src/reviewPrompt.ts). User-only prompts stay valid for the
+        // smoke scripts and the two-stage fallback.
+        messages: [
+          ...(system ? [{ role: "system", content: system }] : []),
+          { role: "user", content: prompt },
+        ],
+        temperature: 0,
+        stream: false,
+        // llama-server ignores unknown kwargs, so this is harmless for
+        // non-thinking templates; thinking templates honour enable_thinking.
+        chat_template_kwargs: { enable_thinking: settings.engineThinking },
+      }),
+    });
+    if (!res.ok) throw new Error(`llama-server chat failed: ${res.status}`);
+    return parseChatResponse(await res.json());
+  };
+}
+
+/**
+ * Bring the engine up: probe the port for an existing healthy llama-server
+ * FIRST (port-probe reuse — a reload burst's warm-starts collapse onto the
+ * one server instead of each spawning their own); otherwise make sure the
+ * binary and GGUF exist, spawn llama-server, and wait until it answers
+ * /health. The returned handle posts to /v1/chat/completions; stop() kills
+ * the server (a no-op for a handle bound to a reused server).
  */
 export async function startEngine(
   settings: AutoModeSettings,
   log: (m: string) => void,
   deps: EngineDeps = realDeps,
 ): Promise<EngineHandle> {
+  const base = `http://127.0.0.1:${settings.enginePort}`;
+
+  // Port-probe reuse: a reload burst loads N plugin instances and each one's
+  // warm-start would spawn its own llama-server (battle: 4 live processes,
+  // 3 unbound, ~9 GB RAM — the per-instance enginePromise cache does not
+  // dedupe across module instances). A healthy server on the port is OURS
+  // (same model/port): bind a handle to it instead of spawning. The reused
+  // handle has no child reference, so its stop() is a no-op — the instance
+  // that spawned the server owns the kill (dispose-only stop).
+  if (await deps.probe(base)) {
+    log(`engine: reusing healthy llama-server on port ${settings.enginePort}`);
+    return { chat: chatOverHttp(base, settings), stop: () => {} };
+  }
+
   const exe = await ensureBinary(settings, log, deps);
   const model = await ensureModel(settings, log, deps);
   const args = [
@@ -243,7 +324,6 @@ export async function startEngine(
   if (settings.engineBackend !== "cpu") args.push("--n-gpu-layers", "99");
   log(`engine: spawning llama-server on port ${settings.enginePort}`);
   const child = deps.spawn(exe, args);
-  const base = `http://127.0.0.1:${settings.enginePort}`;
   try {
     await deps.health(base);
   } catch (err) {
@@ -253,29 +333,7 @@ export async function startEngine(
   }
   log("engine: llama-server healthy");
   return {
-    async chat(prompt: string, system?: string, signal?: AbortSignal): Promise<string> {
-      const res = await fetch(`${base}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        signal,
-        body: JSON.stringify({
-          // Trained single-verdict format: system + user turns
-          // (src/reviewPrompt.ts). User-only prompts stay valid for the
-          // smoke scripts and the two-stage fallback.
-          messages: [
-            ...(system ? [{ role: "system", content: system }] : []),
-            { role: "user", content: prompt },
-          ],
-          temperature: 0,
-          stream: false,
-          // llama-server ignores unknown kwargs, so this is harmless for
-          // non-thinking templates; thinking templates honour enable_thinking.
-          chat_template_kwargs: { enable_thinking: settings.engineThinking },
-        }),
-      });
-      if (!res.ok) throw new Error(`llama-server chat failed: ${res.status}`);
-      return parseChatResponse(await res.json());
-    },
+    chat: chatOverHttp(base, settings),
     stop(): void {
       child.kill();
     },
