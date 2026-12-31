@@ -277,7 +277,8 @@ nuanced/ambiguous judgment; the floor catches what regex or the model can miss.
   protection** (default on).
 - **Audit / explain**: every verdict carries a `ruleId` + a short explain
   trace (which rule fired, on which segment, why). Finalized decisions are
-  appended to `decisions.jsonl` (plugin root, git-ignored) with secret values
+  appended to `decisions.jsonl` (OS temp dir, like the logs — outside the
+  watched plugin root) with secret values
   redacted and size/count retention; `bun run training/harvest.ts` turns real
   decisions into labelled training rows (`training/data/harvested.jsonl`,
   separate from the shipped dataset).

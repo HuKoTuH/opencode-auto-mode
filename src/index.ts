@@ -481,7 +481,7 @@ export function warmStartEngine(
 /**
  * Who decided and under what mode — the context the durable decision log
  * (src/decisions.ts, Phase 5) needs beyond the verdict itself. The `file`
- * override is a test seam; production uses the plugin-root decisions.jsonl.
+ * override is a test seam; production uses the OS-temp-dir decisions.jsonl.
  */
 export interface DecisionContext {
   /** "<provider>/<model>" on the host path, "engine:<presetId>" on the engine path; "catastrophic-floor", "secret-guard" or "tier-guard" when the deterministic layer decided pre-LLM. */

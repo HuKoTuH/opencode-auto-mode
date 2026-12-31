@@ -157,9 +157,12 @@ describe("readDecisionLog", () => {
 });
 
 describe("decisions file location", () => {
-  it("lives at the plugin root, next to auto-mode-settings.json", () => {
-    const settingsDir = path.dirname(fileURLToPath(new URL("../auto-mode-settings.json", import.meta.url)));
+  it("lives under the OS temp dir, outside the watched plugin root", () => {
     assert.equal(path.basename(DECISIONS_FILE), "decisions.jsonl");
-    assert.equal(path.dirname(DECISIONS_FILE), settingsDir);
+    assert.equal(path.dirname(DECISIONS_FILE), path.join(os.tmpdir(), "opencode-auto-mode"));
+    // The plugin root is watched: a write there reloads the plugin (dispose
+    // stops llama-server), so the log must NOT sit in it.
+    const pluginRoot = path.dirname(fileURLToPath(new URL("../package.json", import.meta.url)));
+    assert.notEqual(path.dirname(DECISIONS_FILE), pluginRoot);
   });
 });
