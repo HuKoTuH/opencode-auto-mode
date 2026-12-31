@@ -392,17 +392,28 @@ export default Plugin.define({
               });
               return;
             }
-            const client = ctx.client.rpc(AutoMode);
-            const current = (await client.getSessionMode({ sessionId: sessionID })) as { mode?: string } | undefined;
-            const mode = current?.mode === "read-only" ? "auto" : "read-only";
-            await client.setSessionMode({ sessionId: sessionID, mode });
-            setModeInfo({ sessionID, mode });
-            ctx.ui.toast.show({
-              variant: "success",
-              title: "Auto-mode",
-              message: `Session mode: ${mode}`,
-              duration: 4000,
-            });
+            // Like answer(): the RPC can fail (server offline, method gone) —
+            // warn instead of throwing into the keymap dispatch.
+            try {
+              const client = ctx.client.rpc(AutoMode);
+              const current = (await client.getSessionMode({ sessionId: sessionID })) as { mode?: string } | undefined;
+              const mode = current?.mode === "read-only" ? "auto" : "read-only";
+              await client.setSessionMode({ sessionId: sessionID, mode });
+              setModeInfo({ sessionID, mode });
+              ctx.ui.toast.show({
+                variant: "success",
+                title: "Auto-mode",
+                message: `Session mode: ${mode}`,
+                duration: 4000,
+              });
+            } catch (err) {
+              ctx.ui.toast.show({
+                variant: "warning",
+                title: "Auto-mode",
+                message: `Mode toggle failed: ${err instanceof Error ? err.message : String(err)}`,
+                duration: 4000,
+              });
+            }
           },
         },
       ],

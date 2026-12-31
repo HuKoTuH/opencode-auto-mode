@@ -100,9 +100,25 @@ export default Plugin.define({
     const policy = defaultPolicy({ ...options, trustOwnConfig: settings.trustOwnConfig });
     const allowInProjectEdits = settings.allowInProjectEdits ?? (options.allowInProjectEdits !== false);
 
+    // Per-session mode override (the GUI composer pill). An explicit
+    // setSessionMode wins over auto-detection until the user toggles again
+    // or the server restarts; a session without an override uses transcript
+    // detection exactly as before — the text-declaration patterns in
+    // transcript.ts keep working only while no override is set.
+    const sessionModes = new Map<string, "auto" | "read-only">();
+
+    // Detection cache for getSessionMode (PR #10 review, item 5): the TUI
+    // footer polls it every second and detection re-reads the whole session
+    // context each tick. A short TTL keeps the label fresh enough (a new user
+    // declaration surfaces within one TTL) while cutting the transcript reads
+    // ~3x. An override set via setSessionMode always wins above the cache, so
+    // a stale entry only delays the auto-declared label by at most the TTL.
+    const MODE_CACHE_TTL_MS = 3000;
+    const modeDetectionCache = new Map<string, { at: number; readOnly: boolean }>();
+
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
-        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits }, log);
+        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, modeOverride: sessionModes.get(event.sessionID) }, log);
       } catch (err) {
         log.logJSON("hook error", { error: String(err) });
         throw err;
@@ -125,13 +141,6 @@ export default Plugin.define({
       }
     });
 
-    // Per-session mode override (the GUI composer pill). An explicit
-    // setSessionMode wins over auto-detection until the user toggles again
-    // or the server restarts; a session without an override uses transcript
-    // detection exactly as before — the text-declaration patterns in
-    // transcript.ts keep working only while no override is set.
-    const sessionModes = new Map<string, "auto" | "read-only">();
-
     // GUI bridge (gui/, the desktop window half): the settings page reads and
     // writes the settings file, the mode pill flips the override above, both
     // through Server.RpcAsync (the gui manifest declares `server-rpc`). The
@@ -147,9 +156,16 @@ export default Plugin.define({
         const override = sessionModes.get(sessionId);
         if (override !== undefined) return { mode: override };
         // No override: the same detection the evaluate hook runs — a missing
-        // transcript list means "auto".
+        // transcript list means "auto" — served from the TTL cache above
+        // (PR #10 review, item 5: the TUI footer polls every second).
+        const cached = modeDetectionCache.get(sessionId);
+        if (cached && Date.now() - cached.at < MODE_CACHE_TTL_MS) {
+          return { mode: cached.readOnly ? "read-only" : "auto" };
+        }
         const messages = await messagesFor(ctx, sessionId, log);
-        return { mode: messages && detectReadOnlyMode(messages) ? "read-only" : "auto" };
+        const readOnly = messages ? detectReadOnlyMode(messages) : false;
+        modeDetectionCache.set(sessionId, { at: Date.now(), readOnly });
+        return { mode: readOnly ? "read-only" : "auto" };
       },
       setSessionMode: async (input) => {
         const { sessionId, mode } = input as { sessionId: string; mode: string };
@@ -183,6 +199,13 @@ interface EvaluateDeps {
   policy: ReviewPolicy;
   allowInProjectEdits: boolean;
   readOnly?: boolean;
+  /**
+   * The per-session mode override (the GUI composer pill, set via
+   * setSessionMode). When set it WINS over transcript detection in both
+   * directions — the pill is the user's explicit declaration; detection is
+   * the fallback for sessions that never touched it (PR #10 review).
+   */
+  modeOverride?: "auto" | "read-only";
   /** Test seam: alternate decisions.jsonl for the rows this evaluation writes (same style as DecisionContext.file). */
   file?: string;
 }
@@ -210,8 +233,15 @@ export async function evaluate(
     );
   }
   const messages = await messagesFor(ctx, event.sessionID, log);
-  const readOnly = messages ? detectReadOnlyMode(messages) : false;
-  if (readOnly) log.log("session mode: read-only (user-declared)");
+  // PR #10 review: the composer pill's explicit override (sessionModes, set
+  // via setSessionMode) wins over transcript detection — in BOTH directions,
+  // including lifting read-only back to auto. Without an override the
+  // detection runs exactly as before.
+  const detected = messages ? detectReadOnlyMode(messages) : false;
+  const readOnly = deps.modeOverride !== undefined ? deps.modeOverride === "read-only" : detected;
+  if (readOnly) {
+    log.log(`session mode: read-only (${deps.modeOverride !== undefined ? "explicit override" : "user-declared"})`);
+  }
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
     readOnly,

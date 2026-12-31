@@ -350,12 +350,15 @@ function findInvalidSetting(parsed: Record<string, unknown>): string | undefined
   return undefined;
 }
 
-export function saveSettings(settings: AutoModeSettings): void {
+export function saveSettings(settings: AutoModeSettings): boolean {
   try {
     fs.mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true });
     fs.writeFileSync(SETTINGS_PATH, JSON.stringify(settings, null, 2) + "\n");
+    return true;
   } catch {
-    // best effort — the server falls back to DEFAULT_SETTINGS
+    // Not fatal — the next load falls back to DEFAULT_SETTINGS. Callers that
+    // need to KNOW (the GUI's save toast, PR #10 review) get the false.
+    return false;
   }
 }
 

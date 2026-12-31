@@ -17,11 +17,11 @@
     "./gui-experimental": "./gui/plugin.toml"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p gui/tsconfig.json",
     "test": "bun test"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.0.14"
+    "@opencode/plugin": "^2.7.0"
   },
   "peerDependencies": {
     "@opencode/ui": "*",

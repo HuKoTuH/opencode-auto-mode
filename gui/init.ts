@@ -19,6 +19,9 @@ import ui from "@opencode/ui";
 // ENGINE_PRESETS ids/labels/blurbs) on purpose: the desktop runtime may lack
 // node:fs/node:url, and importing ../src/settings.ts would drag the GUI part
 // out of self-containment. Keep the mirror in sync when a setting is added.
+// KNOWN OMISSION: `trustOwnConfig` (added to settings.ts after this file —
+// PR #12, the local-only trust-boundary toggle) has no row here; save()
+// spreads the fetched settings, so the key still round-trips untouched.
 // ---------------------------------------------------------------------------
 
 type ModelMode = "inherit" | "explicit" | "builtin";
@@ -239,9 +242,18 @@ export default plugin.defineWindow((ctx) => {
     settingsState = { tag: "ready", settings: next };
     settingsChanged.Fire();
     task.spawn(async () => {
-      const res = await Server.RpcAsync("opencode-auto-mode", "saveSettings", { settings: next });
-      if (res.ok) Toast.Success("Auto-mode", "Saved — applies on restart");
-      else Toast.Error("Auto-mode", `Save failed: ${res.error ?? "request failed"}`);
+      try {
+        const res = await Server.RpcAsync("opencode-auto-mode", "saveSettings", { settings: next });
+        if (res.ok) {
+          Toast.Success("Auto-mode", "Saved — applies on restart");
+        } else {
+          Toast.Error("Auto-mode", `Save failed: ${res.error ?? "request failed"}`);
+          fetchSettings(); // resync: the optimistic value never landed
+        }
+      } catch (err) {
+        Toast.Error("Auto-mode", `Save failed: ${err instanceof Error ? err.message : String(err)}`);
+        fetchSettings();
+      }
     });
   }
 
@@ -280,18 +292,37 @@ export default plugin.defineWindow((ctx) => {
     });
   }
 
+  /** Resync after a failed set: clear fetchMode's throttle + in-flight guards
+   * first — a stale in-flight fetch would otherwise early-return and swallow
+   * the resync (its own result is token-guarded either way). */
+  function resyncMode(sessionId: string): void {
+    modeInFlight.delete(sessionId);
+    modeFetchedAt.delete(sessionId);
+    fetchMode(sessionId, true);
+  }
+
   /** The momentary toggle: flip the cache + signal first (instant capsule),
-   * then land the override on the server. On failure, refetch to resync. */
+   * then land the override on the server. The set-response is TOKEN-GUARDED:
+   * a newer click moved on, and its own response resyncs if it fails — rapid
+   * clicks never let a stale response clobber the latest choice. */
   function setMode(sessionId: string, mode: SessionMode): void {
-    modeTokens.set(sessionId, (modeTokens.get(sessionId) ?? 0) + 1);
+    const token = (modeTokens.get(sessionId) ?? 0) + 1;
+    modeTokens.set(sessionId, token);
     modeCache.set(sessionId, mode);
     modeFetchedAt.set(sessionId, Date.now());
     modesChanged.Fire();
     task.spawn(async () => {
-      const res = await Server.RpcAsync("opencode-auto-mode", "setSessionMode", { sessionId, mode });
-      if (!res.ok) {
-        Toast.Error("Auto-mode", `Mode change failed: ${res.error ?? "request failed"}`);
-        fetchMode(sessionId, true);
+      try {
+        const res = await Server.RpcAsync("opencode-auto-mode", "setSessionMode", { sessionId, mode });
+        if ((modeTokens.get(sessionId) ?? 0) !== token) return; // a newer click won
+        if (!res.ok) {
+          Toast.Error("Auto-mode", `Mode change failed: ${res.error ?? "request failed"}`);
+          resyncMode(sessionId);
+        }
+      } catch (err) {
+        if ((modeTokens.get(sessionId) ?? 0) !== token) return;
+        Toast.Error("Auto-mode", `Mode change failed: ${err instanceof Error ? err.message : String(err)}`);
+        resyncMode(sessionId);
       }
     });
   }
@@ -365,10 +396,10 @@ export default plugin.defineWindow((ctx) => {
     title: "Auto-mode",
     description: "Permission reviewer settings for opencode-auto-mode",
     entries: SEARCH_ENTRIES,
-    render: (view: {
-      Memo(key: string, version: string, build: () => unknown): unknown;
-      Handler(cb: (ev: { value?: string; checked?: boolean; text?: string }) => void): unknown;
-    }) =>
+    // The contract's ambient View (generated host types): Memo rebuilds the
+    // subtree only when the version changes; Handler wraps a callback for an
+    // on* property. The desktop host injects these at runtime.
+    render: (view: View) =>
       // The memo version carries the settings-signal version + the load state:
       // every transition (load, save, offline) rebuilds the page; untouched
       // frames cost no script call.
@@ -381,7 +412,7 @@ export default plugin.defineWindow((ctx) => {
         }
         const s = settingsState.settings;
 
-        const numberField = (editor: { Text(): string; SetText(t: string): void }, placeholder: string, apply: (value: number) => void) =>
+        const numberField = (editor: Editor, placeholder: string, apply: (value: number) => void) =>
           ui.field({
             editor,
             placeholder,
@@ -421,7 +452,8 @@ export default plugin.defineWindow((ctx) => {
           ui.settingsList({ title: "Reviewer" }, [
             ui.settingsRow(
               { id: "model", title: "Model", description: "inherit the session model, or set an explicit one" },
-              [
+              // settingsRow takes ONE control: multi-control rows stack a col.
+              ui.col({ gap: 8 }, [
                 ui.segmented({
                   items: SEG_MODEL_MODE,
                   value: s.modelMode,
@@ -433,11 +465,11 @@ export default plugin.defineWindow((ctx) => {
                       ui.field({ editor: ed.modelID, placeholder: "glimmer-gsq-rco-iq3_xxs", onSubmit: view.Handler(submitModel) }),
                     ]
                   : []),
-              ],
+              ]),
             ),
             ui.settingsRow(
               { id: "variant", title: "Reasoning variant", description: "inherit, low, off (none), or a custom id" },
-              [
+              ui.col({ gap: 8 }, [
                 ui.segmented({
                   items: SEG_VARIANT_MODE,
                   value: s.variantMode,
@@ -459,113 +491,101 @@ export default plugin.defineWindow((ctx) => {
                       }),
                     ]
                   : []),
-              ],
+              ]),
             ),
             ui.settingsRow(
               { id: "reviewTimeoutMs", title: "Review timeout", description: "how long one review attempt waits (ms)" },
-              [numberField(ed.reviewTimeoutMs, "90000", (value) => save({ reviewTimeoutMs: value }))],
+              numberField(ed.reviewTimeoutMs, "90000", (value) => save({ reviewTimeoutMs: value })),
             ),
             ui.settingsRow(
               { id: "maxReviewAttempts", title: "Max review attempts", description: "attempts per review stage before escalating" },
-              [numberField(ed.maxReviewAttempts, "3", (value) => save({ maxReviewAttempts: value }))],
+              numberField(ed.maxReviewAttempts, "3", (value) => save({ maxReviewAttempts: value })),
             ),
             ui.settingsRow(
               { id: "retryDelayMs", title: "Retry delay", description: "pause between review attempts (ms)" },
-              [numberField(ed.retryDelayMs, "1000", (value) => save({ retryDelayMs: value }))],
+              numberField(ed.retryDelayMs, "1000", (value) => save({ retryDelayMs: value })),
             ),
             ui.settingsRow(
               { id: "contextTimeoutMs", title: "Context timeout", description: "session / transcript lookup wait (ms)" },
-              [numberField(ed.contextTimeoutMs, "3000", (value) => save({ contextTimeoutMs: value }))],
+              numberField(ed.contextTimeoutMs, "3000", (value) => save({ contextTimeoutMs: value })),
             ),
             ui.settingsRow(
               { id: "maxConsecutiveDenials", title: "Max consecutive denials", description: "backstop before asking the user" },
-              [numberField(ed.maxConsecutiveDenials, "3", (value) => save({ maxConsecutiveDenials: value }))],
+              numberField(ed.maxConsecutiveDenials, "3", (value) => save({ maxConsecutiveDenials: value })),
             ),
             ui.settingsRow(
               { id: "maxTotalDenials", title: "Max total denials", description: "backstop before asking the user" },
-              [numberField(ed.maxTotalDenials, "20", (value) => save({ maxTotalDenials: value }))],
+              numberField(ed.maxTotalDenials, "20", (value) => save({ maxTotalDenials: value })),
             ),
             ui.settingsRow(
               { id: "reviewScope", title: "Review scope", description: "review every permission, or only 'ask' ones" },
-              [
-                ui.segmented({
-                  items: SEG_REVIEW_SCOPE,
-                  value: s.reviewScope,
-                  onChange: view.Handler((ev) => save({ reviewScope: (ev.value ?? s.reviewScope) as ReviewScope })),
-                }),
-              ],
+              ui.segmented({
+                items: SEG_REVIEW_SCOPE,
+                value: s.reviewScope,
+                onChange: view.Handler((ev) => save({ reviewScope: (ev.value ?? s.reviewScope) as ReviewScope })),
+              }),
             ),
             ui.settingsRow(
               { id: "allowInProjectEdits", title: "Allow in-project edits", description: "auto-allow edit/write inside the project" },
-              [ui.switch({ checked: s.allowInProjectEdits, onChange: view.Handler((ev) => save({ allowInProjectEdits: ev.checked ?? s.allowInProjectEdits })) })],
+              ui.switch({ checked: s.allowInProjectEdits, onChange: view.Handler((ev) => save({ allowInProjectEdits: ev.checked ?? s.allowInProjectEdits })) }),
             ),
             ui.settingsRow(
               { id: "secretProtection", title: "Secret protection", description: "hard block on reading/writing .env, keys, credentials" },
-              [ui.switch({ checked: s.secretProtection, onChange: view.Handler((ev) => save({ secretProtection: ev.checked ?? s.secretProtection })) })],
+              ui.switch({ checked: s.secretProtection, onChange: view.Handler((ev) => save({ secretProtection: ev.checked ?? s.secretProtection })) }),
             ),
             ui.settingsRow(
               { id: "safetyLevel", title: "Safety level", description: "standard (ASK allowed), strict (fail-closed), paranoid (maximal conservatism)" },
-              [
-                ui.segmented({
-                  items: SEG_SAFETY_LEVEL,
-                  value: s.safetyLevel,
-                  onChange: view.Handler((ev) => save({ safetyLevel: (ev.value ?? s.safetyLevel) as SafetyLevel })),
-                }),
-              ],
+              ui.segmented({
+                items: SEG_SAFETY_LEVEL,
+                value: s.safetyLevel,
+                onChange: view.Handler((ev) => save({ safetyLevel: (ev.value ?? s.safetyLevel) as SafetyLevel })),
+              }),
             ),
             ui.settingsRow(
               { id: "useSecondSlotForReviewer", title: "Use second slot for reviewer", description: "Strata parallel=2 keeps chat cache in slot 0" },
-              [
-                ui.switch({
-                  checked: s.useSecondSlotForReviewer,
-                  onChange: view.Handler((ev) => save({ useSecondSlotForReviewer: ev.checked ?? s.useSecondSlotForReviewer })),
-                }),
-              ],
+              ui.switch({
+                checked: s.useSecondSlotForReviewer,
+                onChange: view.Handler((ev) => save({ useSecondSlotForReviewer: ev.checked ?? s.useSecondSlotForReviewer })),
+              }),
             ),
           ]),
 
           ui.settingsList({ title: "Engine" }, [
             ui.settingsRow(
               { id: "engineEnabled", title: "Engine enabled", description: "run reviews on the plugin's own llama-server" },
-              [ui.switch({ checked: s.engineEnabled, onChange: view.Handler((ev) => save({ engineEnabled: ev.checked ?? s.engineEnabled })) })],
+              ui.switch({ checked: s.engineEnabled, onChange: view.Handler((ev) => save({ engineEnabled: ev.checked ?? s.engineEnabled })) }),
             ),
             ui.settingsRow(
               { id: "engineThinking", title: "Engine thinking", description: "emit reasoning via chat_template_kwargs.enable_thinking" },
-              [ui.switch({ checked: s.engineThinking, onChange: view.Handler((ev) => save({ engineThinking: ev.checked ?? s.engineThinking })) })],
+              ui.switch({ checked: s.engineThinking, onChange: view.Handler((ev) => save({ engineThinking: ev.checked ?? s.engineThinking })) }),
             ),
             ui.settingsRow(
               { id: "engineBackend", title: "Engine backend", description: "cpu (default), cuda, vulkan" },
-              [
-                ui.segmented({
-                  items: SEG_ENGINE_BACKEND,
-                  value: s.engineBackend,
-                  onChange: view.Handler((ev) => save({ engineBackend: (ev.value ?? s.engineBackend) as EngineBackend })),
-                }),
-              ],
+              ui.segmented({
+                items: SEG_ENGINE_BACKEND,
+                value: s.engineBackend,
+                onChange: view.Handler((ev) => save({ engineBackend: (ev.value ?? s.engineBackend) as EngineBackend })),
+              }),
             ),
             ui.settingsRow(
               { id: "engineBinaryDir", title: "Engine binary dir", description: "where llama-server is downloaded (empty = default)" },
-              [
-                ui.field({
-                  editor: ed.engineBinaryDir,
-                  placeholder: "<plugin>/engine/bin",
-                  onSubmit: view.Handler(() => save({ engineBinaryDir: ed.engineBinaryDir.Text().trim() })),
-                }),
-              ],
+              ui.field({
+                editor: ed.engineBinaryDir,
+                placeholder: "<plugin>/engine/bin",
+                onSubmit: view.Handler(() => save({ engineBinaryDir: ed.engineBinaryDir.Text().trim() })),
+              }),
             ),
             ui.settingsRow(
               { id: "engineModelsDir", title: "Engine models dir", description: "where GGUF models are downloaded (empty = default)" },
-              [
-                ui.field({
-                  editor: ed.engineModelsDir,
-                  placeholder: "<plugin>/engine/models",
-                  onSubmit: view.Handler(() => save({ engineModelsDir: ed.engineModelsDir.Text().trim() })),
-                }),
-              ],
+              ui.field({
+                editor: ed.engineModelsDir,
+                placeholder: "<plugin>/engine/models",
+                onSubmit: view.Handler(() => save({ engineModelsDir: ed.engineModelsDir.Text().trim() })),
+              }),
             ),
             ui.settingsRow(
               { id: "engineModel", title: "Engine model", description: "preset, HF repo+file, or local path" },
-              [
+              ui.col({ gap: 8 }, [
                 ui.segmented({
                   items: SEG_ENGINE_MODEL,
                   value: s.engineModel.kind === "preset" ? s.engineModel.presetId : s.engineModel.kind === "hf" ? "custom-hf" : "local-path",
@@ -604,15 +624,15 @@ export default plugin.defineWindow((ctx) => {
                       }),
                     ]
                   : []),
-              ],
+              ]),
             ),
             ui.settingsRow(
               { id: "enginePort", title: "Engine port", description: "local port for llama-server" },
-              [numberField(ed.enginePort, "8123", (value) => save({ enginePort: value }))],
+              numberField(ed.enginePort, "8123", (value) => save({ enginePort: value })),
             ),
             ui.settingsRow(
               { id: "engineContextSize", title: "Engine context size", description: "reviewer context window" },
-              [numberField(ed.engineContextSize, "8192", (value) => save({ engineContextSize: value }))],
+              numberField(ed.engineContextSize, "8192", (value) => save({ engineContextSize: value })),
             ),
           ]),
         ]);

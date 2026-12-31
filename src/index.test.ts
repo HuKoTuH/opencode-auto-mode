@@ -756,6 +756,88 @@ describe("evaluate guard order (floor → secret → tier)", () => {
   });
 });
 
+describe("session mode override (composer pill, PR #10 review)", () => {
+  // sessionModes (set via setSessionMode) must be consulted by evaluate():
+  // the pill is the user's explicit declaration and wins over transcript
+  // detection in BOTH directions; a session without an override keeps the
+  // detection. The mode lands on the persisted decision row, and the
+  // tier-deny path pins it WITHOUT the engine — the owner's settings may run
+  // reviews on the local engine, and this seam must not spawn it.
+  const user = (text: string) => ({ type: "user", text });
+
+  async function evaluateWithMode(
+    sessionID: string,
+    transcript: unknown[],
+    modeOverride: "auto" | "read-only" | undefined,
+    file: string,
+  ): Promise<Evaluation> {
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => transcript,
+      },
+      generate: { text: async () => ({ text: "ALLOW: unused" }) },
+    };
+    const event: Evaluation = { sessionID, action: "shell", resources: ["sudo apt install x"], effect: "ask" };
+    await evaluate(
+      ctx,
+      event,
+      {
+        reviewerModel: undefined,
+        reviewScope: "all",
+        policy: defaultPolicy(),
+        allowInProjectEdits: true,
+        ...(modeOverride !== undefined ? { modeOverride } : {}),
+        file,
+      },
+      log,
+    );
+    return event;
+  }
+
+  it("the override wins over an auto-declaring transcript", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-override-"));
+    const file = path.join(dir, "decisions.jsonl");
+    try {
+      const event = await evaluateWithMode("s-override-ro", [user("fix the hero layout")], "read-only", file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "read-only");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the override lifts a read-only-declaring transcript back to auto", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-override-"));
+    const file = path.join(dir, "decisions.jsonl");
+    try {
+      const event = await evaluateWithMode("s-override-auto", [user("enter read-only mode and investigate")], "auto", file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "auto");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("without an override the transcript detection decides", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-override-"));
+    const file = path.join(dir, "decisions.jsonl");
+    try {
+      const event = await evaluateWithMode("s-override-detect", [user("enter read-only mode and investigate")], undefined, file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "read-only");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("owner no-ask gates (subagent launch, built-in skill)", () => {
   // The gate rules short-circuit BEFORE the reviewer: the fake generate here
   // DENIES everything, so an "allow" effect proves the LLM was never asked.
