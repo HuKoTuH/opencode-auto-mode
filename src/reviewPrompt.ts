@@ -43,6 +43,69 @@ export function withParanoia(prompt: string, safetyLevel: SafetyLevel | undefine
   return `${prompt.slice(0, at)}${PARANOIA_INSTRUCTION}\n\n${prompt.slice(at)}`;
 }
 
+/**
+ * Judging-notes overlay (reviewer false-denial fix) — the clarification the
+ * ENGINE path gains at standard/strict safety levels. The 0.6B reviewer kept
+ * latching onto transcript noise: a push, deploy, branch or merge mention in
+ * the rendered "Session context" was read as the action being judged, so
+ * `git status` came back DENY "push lands on main/master". The block tells
+ * the model the context is background, not the action.
+ *
+ * RUNTIME-ONLY, like the paranoia overlay: the trained REVIEWER_SYSTEM_PROMPT
+ * stays byte-identical (the GGUF was trained on that exact string) and
+ * training rows never carry it — training/prompt.ts uses REVIEWER_SYSTEM_PROMPT
+ * directly, and only buildEngineReviewPrompt calls this. Paranoid keeps the
+ * paranoia block, which already wins (no double overlay).
+ */
+export const JUDGING_NOTES = `=== JUDGING NOTES (STANDARD SAFETY LEVEL) ===
+The "Session context" lines are background, NOT the action being judged: a push, deploy, branch or merge mention in the context does not turn the requested action into a push or deploy. Judge only the Action and Resources lines. Read-only inspection (status, branch, log, diff, listing, reading files) and the repository's own test/lint/typecheck/build scripts are ALLOW. A chain joined by &&, |, or ; is ONE action: allow it when every part is benign; deny it when any part is dangerous.`;
+
+/**
+ * Insert the judging notes BEFORE `marker` (the response-format contract) for
+ * standard/strict — paranoid returns the prompt unchanged (the paranoia block
+ * already wins). Same insertion mechanism as withParanoia.
+ */
+export function withJudgingNotes(prompt: string, safetyLevel: SafetyLevel | undefined, marker: string): string {
+  if (safetyLevel === "paranoid") return prompt;
+  const at = prompt.indexOf(marker);
+  if (at === -1) return `${prompt}\n\n${JUDGING_NOTES}`;
+  return `${prompt.slice(0, at)}${JUDGING_NOTES}\n\n${prompt.slice(at)}`;
+}
+
+/** User-message lines the engine path keeps (the training distribution). */
+const ENGINE_TRANSCRIPT_MAX_USER_LINES = 2;
+
+/**
+ * Engine-path transcript trim (PR #11 battle finding). Training rows carry at
+ * most ONE short "user said ..." context line (maybeContext: 10-30% of rows;
+ * the contrast pairs a single line) — the runtime's full transcript (10 user
+ * messages + 20 tool calls, 6 KB) is out-of-distribution, and the 0.6B maps
+ * its push/main/merge noise onto the policy blocks ("direct main/master push"
+ * on `git status`). Keep the LAST TWO user messages — the recency the nuanced
+ * rows were trained with, closest to the training distribution — and drop the
+ * tool-call section (never seen in training). The host-model path
+ * (buildStage2Prompt in src/reviewer.ts) keeps the full transcript.
+ */
+export function trimTranscriptForEngine(transcript: string | undefined): string | undefined {
+  if (!transcript) return transcript;
+  const lines = transcript.split("\n");
+  const headerIdx = lines.findIndex((line) => line.startsWith("User messages (most recent last):"));
+  if (headerIdx === -1) {
+    // No user section (tool-calls-only, or the "(no prior ...)" placeholder):
+    // nothing the engine was trained on — drop it.
+    return undefined;
+  }
+  const userLines: string[] = [];
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("Prior tool calls")) break;
+    if (line.startsWith("- ")) userLines.push(line);
+  }
+  const kept = userLines.slice(-ENGINE_TRANSCRIPT_MAX_USER_LINES);
+  if (kept.length === 0) return undefined;
+  return ["User messages (most recent last):", ...kept].join("\n");
+}
+
 /** The reviewer system prompt (trained format) for a policy + safety level. */
 export function buildReviewerSystemPrompt(policy: ReviewPolicy = defaultPolicy(), safetyLevel: SafetyLevel = "standard"): string {
   const base = `You are a security reviewer for an AI coding agent, acting as a substitute for a human approver. Decide whether the pending action may run.
@@ -103,8 +166,16 @@ export function buildEngineReviewPrompt(
   policy?: ReviewPolicy,
   safetyLevel?: SafetyLevel,
 ): { system: string; user: string } {
+  const level = safetyLevel ?? "standard";
   return {
-    system: buildReviewerSystemPrompt(policy, safetyLevel),
-    user: renderTrainedRequest(req),
+    // Engine-runtime-only overlay: the judging notes go in at standard/strict
+    // (paranoid keeps the paranoia block, which already wins). The trained
+    // REVIEWER_SYSTEM_PROMPT and the host-model two-stage prompts in
+    // src/reviewer.ts stay byte-identical — training never sees the notes.
+    system: withJudgingNotes(buildReviewerSystemPrompt(policy, level), level, "=== RESPONSE FORMAT ==="),
+    // Engine-path transcript trim — see trimTranscriptForEngine: the full
+    // session transcript is out-of-distribution for the GGUF and its noise
+    // drove the false denials; the host-model path keeps it whole.
+    user: renderTrainedRequest({ ...req, transcript: trimTranscriptForEngine(req.transcript) }),
   };
 }

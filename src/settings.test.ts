@@ -57,6 +57,15 @@ describe("loadSettings degraded state (hybrid plan Step 1)", () => {
     return { result, warnings };
   }
 
+  it("a leading UTF-8 BOM does not degrade the file (Windows editors add it)", () => {
+    const { file, dir } = tempFile("\uFEFF" + JSON.stringify({ reviewTimeoutMs: 60_000 }));
+    const { result, warnings } = load(file);
+    assert.equal(result.posture, "ready");
+    assert.equal(result.settings.reviewTimeoutMs, 60_000);
+    assert.deepEqual(warnings, []);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("missing file -> DEFAULT_SETTINGS, one warning naming the file, never throws", () => {
     const { file, dir } = tempFile(null);
     try {
@@ -265,5 +274,38 @@ describe("engine settings", () => {
     assert.ok(tiny);
     assert.equal(tiny.repo, "DavidAU/Qwen3-Zero-Coder-Reasoning-V2-0.8B-NEO-EX-GGUF");
     assert.ok(tiny.file.endsWith("Q4_K_M-imat.gguf"));
+  });
+});
+
+describe("trustOwnConfig (local-only trusted boundary)", () => {
+  it("defaults to false — the git version of the repo does not enable it", () => {
+    assert.equal(DEFAULT_SETTINGS.trustOwnConfig, false);
+  });
+
+  it("loads from a valid partial file over the defaults", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-settings-"));
+    try {
+      const file = path.join(dir, "auto-mode-settings.json");
+      fs.writeFileSync(file, JSON.stringify({ trustOwnConfig: true }));
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.posture, "ready");
+      assert.equal(result.settings.trustOwnConfig, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a wrong-typed value degrades the file, naming the key", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-settings-"));
+    try {
+      const file = path.join(dir, "auto-mode-settings.json");
+      fs.writeFileSync(file, JSON.stringify({ trustOwnConfig: "yes" }));
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.posture, "degraded");
+      assert.match(result.reason ?? "", /trustOwnConfig/);
+      assert.deepEqual(result.settings, DEFAULT_SETTINGS);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

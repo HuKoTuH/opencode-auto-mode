@@ -82,6 +82,16 @@ const MODE_LIFT_PATTERNS = [
   /можно (писать|править|редактировать|изменять)/i,
   /сним(и|ай) режим/i,
   /отмен(и|и) режим/i,
+  // The owner's own lift words: a bare "go on" / "do it" / "I allow it" after
+  // a read-only declaration lifts the mode. «ок» is two letters, so it is
+  // token-bounded — «окно» / «покорный» must not lift it.
+  /продолжай/i,
+  /давай/i,
+  /(^|[^\p{L}])ок([^\p{L}]|$)/iu,
+  /разрешаю/i,
+  /применяй/i,
+  /делай/i,
+  /действуй/i,
 ];
 
 /**

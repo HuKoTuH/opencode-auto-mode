@@ -12,7 +12,7 @@ import { defaultPolicy, type PolicyOptions, type ReviewPolicy } from "./policy.j
 import { detectReadOnlyMode, extractTranscript } from "./transcript.js";
 import { BUILTIN_MODEL, loadSettingsDetailed, variantForMode, type SafetyLevel } from "./settings.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
-import { getEngine, stopEngine, type EngineHandle } from "./engine.js";
+import { getEngine, stopEngine, PLUGIN_ROOT, type EngineHandle } from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import {
   buildStage1Prompt,
@@ -88,7 +88,7 @@ export default Plugin.define({
           ? settings.model
           : options.model;
     const reviewScope = settings.reviewScope ?? (options.review === "prompts" ? "prompts" : "all");
-    const policy = defaultPolicy(options);
+    const policy = defaultPolicy({ ...options, trustOwnConfig: settings.trustOwnConfig });
     const allowInProjectEdits = settings.allowInProjectEdits ?? (options.allowInProjectEdits !== false);
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
@@ -163,6 +163,14 @@ export async function evaluate(
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
     readOnly,
+    // The plugin's own config is editable only when the owner trusts it
+    // (trustOwnConfig, local-only by default): the session's project dir is
+    // another repo, so without this the settings file sits outside the
+    // boundary and every edit of it queues behind the reviewer.
+    trustedExtraDir: settings.trustOwnConfig ? PLUGIN_ROOT : undefined,
+    // A skill permission carries the skill's ID only; the registry knows
+    // WHERE it lives, and the built-in-vs-installed rule needs that.
+    skillPath: event.action === "skill" ? await skillPathFor(ctx, event.resources[0] ?? "", log) : undefined,
   });
   log.logJSON("classification", { ...classification, effect: event.effect });
 
@@ -283,6 +291,37 @@ interface PluginContext {
     }>;
     context(input: { sessionID: string }): Promise<unknown[]>;
   };
+  /**
+   * The skill registry. Optional on purpose: the skill rule only needs it to
+   * tell a built-in skill from an installed one, and a runtime without it
+   * (or a lookup that fails) simply leaves the load under review.
+   */
+  skill?: {
+    list(input?: { location?: { directory?: string } }): Promise<{ data: Array<{ id: string; path: string }> }>;
+  };
+}
+
+/**
+ * Where a skill load comes from: the permission event names the skill, the
+ * registry gives its location. Built-in skills are addressed by OpenCode's
+ * virtual `skill://` scheme, an installed one is a file path — the tier rule
+ * (src/tiers.ts) reads that as built-in vs installed. Undefined when the
+ * registry is missing, the id is unknown, or the lookup times out: the load
+ * then weighs like any other action.
+ */
+async function skillPathFor(
+  ctx: PluginContext,
+  id: string,
+  log: ReturnType<typeof createLogger>,
+): Promise<string | undefined> {
+  if (!id || !ctx.skill) return undefined;
+  try {
+    const { data } = await withTimeout(ctx.skill.list(), CONTEXT_TIMEOUT_MS);
+    return data.find((skill) => skill.id === id)?.path;
+  } catch (err) {
+    log.log(`skill lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
 }
 
 async function sessionInfoFor(

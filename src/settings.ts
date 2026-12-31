@@ -119,6 +119,15 @@ export interface AutoModeSettings {
   /** In-project edit/write auto-allow (demoted to review in read-only mode). */
   allowInProjectEdits: boolean;
   /**
+   * Count the plugin's OWN directory (auto-mode-settings.json, engine assets)
+   * as part of the editable trusted boundary. LOCAL-ONLY by design: the
+   * default is false so the git version of the repo does not enable it — the
+   * owner's own gitignored settings file switches it on for their machine,
+   * where the session's project dir is a different repo and the plugin's own
+   * config would otherwise sit outside the boundary.
+   */
+  trustOwnConfig: boolean;
+  /**
    * Toggle the deterministic secret path-guard (hybrid plan, Step 2): a hard
    * block on content access to .env/keys/credentials, before the tiers and
    * the LLM. `false` skips the guard — the policy still lists secrets as a
@@ -158,6 +167,7 @@ export const DEFAULT_SETTINGS: AutoModeSettings = {
   maxTotalDenials: 20,
   reviewScope: "all",
   allowInProjectEdits: true,
+  trustOwnConfig: false,
   secretProtection: true,
   safetyLevel: "standard",
   engineEnabled: false,
@@ -222,6 +232,9 @@ export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLo
   } catch (err) {
     return degraded(readFailureReason(err));
   }
+  // A leading UTF-8 BOM (Windows editors love it) must not degrade the whole
+  // file to defaults — JSON.parse rejects it ("Unrecognized token '﻿'").
+  raw = raw.replace(/^\uFEFF/, "");
 
   let parsed: unknown;
   try {
@@ -313,6 +326,7 @@ const SETTINGS_CHECKS: Record<keyof AutoModeSettings, { expected: string; ok: (v
   maxTotalDenials: { expected: "number", ok: isFiniteNumber },
   reviewScope: { expected: '"all" | "prompts"', ok: (v) => isOneOf(v, ["all", "prompts"]) },
   allowInProjectEdits: { expected: "boolean", ok: isBoolean },
+  trustOwnConfig: { expected: "boolean", ok: isBoolean },
   secretProtection: { expected: "boolean", ok: isBoolean },
   safetyLevel: { expected: '"standard" | "strict" | "paranoid"', ok: (v) => isOneOf(v, ["standard", "strict", "paranoid"]) },
   engineEnabled: { expected: "boolean", ok: isBoolean },
