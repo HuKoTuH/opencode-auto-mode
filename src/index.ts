@@ -148,7 +148,7 @@ export default Plugin.define({
     const rpcRegistration = await ctx.rpc.register(AutoMode, {
       getSettings: async () => ({ settings: loadSettings() }),
       saveSettings: async (input) => {
-        saveSettings((input as { settings: AutoModeSettings }).settings);
+        saveSettingsRpc((input as { settings: AutoModeSettings }).settings);
         return {};
       },
       getSessionMode: async (input) => {
@@ -192,6 +192,23 @@ export default Plugin.define({
     };
   },
 });
+
+/**
+ * The saveSettings RPC body, extracted for tests (PR #10 review residual):
+ * the disk write is VERIFIABLE — a failed write throws, the RPC response
+ * carries the error (res.ok false) and the GUI toasts "Save failed" instead
+ * of "Saved" over a value that vanishes at restart. Exported for tests (same
+ * seam style as evaluate/applyReviewVerdict).
+ */
+export interface SaveSettingsSeam {
+  /** The write: production `saveSettings` (boolean — false on a failed disk write); tests inject the failure. */
+  write: (settings: AutoModeSettings) => boolean;
+}
+
+export function saveSettingsRpc(settings: AutoModeSettings, seam?: SaveSettingsSeam): void {
+  const write = seam?.write ?? saveSettings;
+  if (!write(settings)) throw new Error("settings file write failed");
+}
 
 interface EvaluateDeps {
   reviewerModel: ReviewerModel | undefined;

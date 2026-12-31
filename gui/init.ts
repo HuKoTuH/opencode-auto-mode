@@ -265,6 +265,11 @@ export default plugin.defineWindow((ctx) => {
    * stale was overtaken by a newer toggle and must not clobber it. */
   const modeTokens = new Map<string, number>();
   const modeFetchedAt = new Map<string, number>();
+  /** Per-session chain of in-flight setSessionMode RPCs (PR #10 residual):
+   * rapid clicks land at the server IN ORDER, so the server's last arrival
+   * equals the last click and the cache cannot diverge from it. The token
+   * guard in setMode still owns the response handling. */
+  const modeSets = new Map<string, Promise<void>>();
 
   function fetchMode(sessionId: string, force = false): void {
     if (modeInFlight.has(sessionId)) return;
@@ -302,16 +307,19 @@ export default plugin.defineWindow((ctx) => {
   }
 
   /** The momentary toggle: flip the cache + signal first (instant capsule),
-   * then land the override on the server. The set-response is TOKEN-GUARDED:
-   * a newer click moved on, and its own response resyncs if it fails — rapid
-   * clicks never let a stale response clobber the latest choice. */
+   * then land the override on the server — SERIALIZED per session (each set
+   * waits for the previous one, so rapid clicks land at the server in order
+   * and the server's last arrival equals the last click). The set-response
+   * is TOKEN-GUARDED: a newer click moved on, and its own response resyncs
+   * if it fails. */
   function setMode(sessionId: string, mode: SessionMode): void {
     const token = (modeTokens.get(sessionId) ?? 0) + 1;
     modeTokens.set(sessionId, token);
     modeCache.set(sessionId, mode);
     modeFetchedAt.set(sessionId, Date.now());
     modesChanged.Fire();
-    task.spawn(async () => {
+    const prev = modeSets.get(sessionId) ?? Promise.resolve();
+    const run: Promise<void> = prev.then(async () => {
       try {
         const res = await Server.RpcAsync("opencode-auto-mode", "setSessionMode", { sessionId, mode });
         if ((modeTokens.get(sessionId) ?? 0) !== token) return; // a newer click won
@@ -324,6 +332,10 @@ export default plugin.defineWindow((ctx) => {
         Toast.Error("Auto-mode", `Mode change failed: ${err instanceof Error ? err.message : String(err)}`);
         resyncMode(sessionId);
       }
+    });
+    modeSets.set(sessionId, run);
+    task.spawn(async () => {
+      await run;
     });
   }
 

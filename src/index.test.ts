@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
 import { getEngine, stopEngine, resetEngineSingleton, type EngineDeps, type EngineHandle } from "./engine.js";
 import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
@@ -835,6 +835,22 @@ describe("session mode override (composer pill, PR #10 review)", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("saveSettingsRpc (PR #10 review residual)", () => {
+  // The RPC body must NOT swallow the disk write: saveSettings reports the
+  // failure (false), the body throws, the RPC response carries the error
+  // (res.ok false) — the GUI toasts "Save failed" instead of "Saved" over a
+  // value that vanishes at restart. The seam injects the failure (the file
+  // write itself has no seam).
+  it("throws when the disk write fails", () => {
+    assert.throws(() => saveSettingsRpc(DEFAULT_SETTINGS, { write: () => false }), /write failed/);
+  });
+  it("passes the settings through and stays silent on success", () => {
+    let seen: AutoModeSettings | undefined;
+    saveSettingsRpc(DEFAULT_SETTINGS, { write: (s) => { seen = s; return true; } });
+    assert.equal(seen, DEFAULT_SETTINGS);
   });
 });
 
