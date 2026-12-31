@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
-import { getEngine, stopEngine, type EngineDeps } from "./engine.js";
+import { getEngine, stopEngine, resetEngineSingleton, type EngineDeps, type EngineHandle } from "./engine.js";
 import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
 import { FAIL_OPEN_FACT, type ExplainTrace } from "./audit.js";
@@ -864,6 +864,35 @@ describe("warmStartEngine (engine lifecycle)", () => {
     const handle = await getEngine(settings, () => {}, deps);
     assert.ok(handle);
     assert.equal(healthCalls, 2);
+    await stopEngine();
+  });
+
+  it("collapses a 4-load burst onto ONE spawn — warm-starts join the process-global slot", async () => {
+    resetEngineSingleton(); // the start slot is process-global: start clean
+    const settings = warmSettings();
+    let spawns = 0;
+    let probes = 0;
+    const deps = warmDeps({
+      // Scenario fidelity: from the second warm-start on, the port would
+      // answer healthy (the probe backstop). The slot is what actually
+      // dedupes — later warm-starts join the in-flight start, no probe.
+      probe: async () => ++probes > 1,
+      spawn: () => {
+        spawns++;
+        return { kill: () => {} };
+      },
+    });
+    const handles: Array<EngineHandle | undefined> = [];
+    for (let load = 0; load < 4; load++) {
+      // Four plugin loads in a row — in production each is a fresh module
+      // instance with an empty cache; the globalThis slot is what makes them
+      // one server. Each load's warm start, joined like a review would.
+      warmStartEngine(settings, log, deps);
+      handles.push(await getEngine(settings, () => {}, deps));
+      assert.ok(handles[load]);
+    }
+    assert.equal(spawns, 1);
+    assert.ok(handles.every((h) => h === handles[0]));
     await stopEngine();
   });
 });

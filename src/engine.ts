@@ -82,8 +82,8 @@ export interface EngineDeps {
   /** Start llama-server; the handle only needs kill(). */
   spawn: (exe: string, args: string[]) => { kill(): void };
   /** True when a llama-server already answers /health on the port within the
-   * probe window (port-probe reuse across reload bursts); false when nothing
-   * healthy answers in time. */
+   * probe window (backstop for the cross-process / stale-slot case); false
+   * when nothing healthy answers in time. */
   probe: (base: string) => Promise<boolean>;
   /** Resolve once llama-server answers /health; reject when it never does. */
   health: (base: string) => Promise<void>;
@@ -95,10 +95,11 @@ const HEALTH_TIMEOUT_MS = 180_000;
 
 /**
  * Port-probe window: how long startEngine waits for an EXISTING llama-server
- * on the port to answer /health before spawning its own. It must outlast the
- * first server's spawn-to-healthy (measured 1-3 s in events.log), or a reload
- * burst (~400 ms of plugin loads) still spawns one server per load — the
- * probe polls the port while it waits.
+ * on the port to answer /health before spawning its own. This is the
+ * BACKSTOP — the primary dedupe for reload bursts is the process-global
+ * start slot (getEngine), because spawn-to-healthy (measured 1-8 s across
+ * battles) can outlast any sane window. The probe covers the cross-process /
+ * stale-slot case: a healthy server left by an earlier process is reused.
  */
 const ENGINE_PROBE_TIMEOUT_MS = 5_000;
 /** Pause between probe polls inside the window. */
@@ -301,13 +302,14 @@ export async function startEngine(
 ): Promise<EngineHandle> {
   const base = `http://127.0.0.1:${settings.enginePort}`;
 
-  // Port-probe reuse: a reload burst loads N plugin instances and each one's
-  // warm-start would spawn its own llama-server (battle: 4 live processes,
-  // 3 unbound, ~9 GB RAM — the per-instance enginePromise cache does not
-  // dedupe across module instances). A healthy server on the port is OURS
-  // (same model/port): bind a handle to it instead of spawning. The reused
-  // handle has no child reference, so its stop() is a no-op — the instance
-  // that spawned the server owns the kill (dispose-only stop).
+  // Port-probe backstop: the process-global start slot (getEngine) is the
+  // primary dedupe for reload bursts; the probe catches the cross-process /
+  // stale-slot case — a healthy server already on the port (left by an
+  // earlier process, or after the slot was cleared) is OURS (same model/
+  // port): bind a handle to it instead of spawning a second one on the same
+  // port. The reused handle has no child reference, so its stop() is a
+  // no-op — the instance that spawned the server owns the kill (dispose-only
+  // stop).
   if (await deps.probe(base)) {
     log(`engine: reusing healthy llama-server on port ${settings.enginePort}`);
     return { chat: chatOverHttp(base, settings), stop: () => {} };
@@ -340,13 +342,34 @@ export async function startEngine(
   };
 }
 
-let enginePromise: Promise<EngineHandle> | undefined;
+/**
+ * Symbol key for the process-global engine slot — see EngineGlobalScope.
+ */
+const ENGINE_SLOT = Symbol("opencode-auto-mode.engine");
 
 /**
- * Lazy singleton: start on first use when the engine is enabled. Caches the
- * start *promise*, not the handle — two concurrent first reviews must share
- * one llama-server instead of each spawning one on the same port. A failed
- * start clears the cache so the next call retries.
+ * globalThis shape carrying the engine start slot. A plugin reload creates a
+ * NEW module instance with an empty cache, but llama-server is a
+ * PROCESS-level resource: the in-flight/started start promise lives here, so
+ * concurrent AND sequential-across-reload warm-starts join the SAME promise
+ * (one spawn). The port-probe in startEngine stays as a backstop for the
+ * cross-process / stale-slot case.
+ */
+type EngineGlobalScope = typeof globalThis & {
+  [ENGINE_SLOT]?: Promise<EngineHandle>;
+};
+
+function engineScope(): EngineGlobalScope {
+  return globalThis as EngineGlobalScope;
+}
+
+/**
+ * Process-global lazy singleton: start on first use when the engine is
+ * enabled. The start *promise* (not the handle) lives on globalThis — two
+ * concurrent first reviews must share one llama-server instead of each
+ * spawning one on the same port, and so must warm-starts from four plugin
+ * loads in a row (each a fresh module instance in production). A failed
+ * start clears the slot so the next call retries.
  */
 export async function getEngine(
   settings: AutoModeSettings,
@@ -354,24 +377,36 @@ export async function getEngine(
   deps: EngineDeps = realDeps,
 ): Promise<EngineHandle | undefined> {
   if (!settings.engineEnabled) return undefined;
-  if (!enginePromise) {
-    const started = startEngine(settings, log, deps);
-    enginePromise = started;
-    // A failed start clears the cache so the next call retries — but only
+  const scope = engineScope();
+  let started = scope[ENGINE_SLOT];
+  if (!started) {
+    started = startEngine(settings, log, deps);
+    scope[ENGINE_SLOT] = started;
+    // A failed start clears the slot so the next call retries — but only
     // while it is still the cached promise (stopEngine may have swapped in a
     // newer start meanwhile).
     started.catch(() => {
-      if (enginePromise === started) enginePromise = undefined;
+      if (scope[ENGINE_SLOT] === started) scope[ENGINE_SLOT] = undefined;
     });
   }
-  return enginePromise;
+  return started;
 }
 
 export async function stopEngine(): Promise<void> {
-  const promise = enginePromise;
-  enginePromise = undefined;
+  const scope = engineScope();
+  const promise = scope[ENGINE_SLOT];
+  scope[ENGINE_SLOT] = undefined;
   // If the start is still pending, stop the handle once it is up rather than
   // blocking unload on a server that may never become healthy.
   const handle = await promise?.catch(() => undefined);
   handle?.stop();
+}
+
+/**
+ * Test seam: clear the process-global start slot WITHOUT stopping the handle
+ * (its owner stops it via stopEngine). Pins call it first so a start leaked
+ * from an earlier case cannot be served here.
+ */
+export function resetEngineSingleton(): void {
+  engineScope()[ENGINE_SLOT] = undefined;
 }

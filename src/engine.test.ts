@@ -149,7 +149,7 @@ describe("ensureModel", () => {
   });
 });
 
-import { startEngine, getEngine, stopEngine } from "./engine.js";
+import { startEngine, getEngine, stopEngine, resetEngineSingleton } from "./engine.js";
 
 function engineSettings(overrides: Partial<AutoModeSettings> = {}): AutoModeSettings {
   return {
@@ -364,6 +364,7 @@ describe("getEngine", () => {
   });
 
   it("starts the server only once when two reviews race the first call", async () => {
+    resetEngineSingleton(); // the start slot is process-global: start clean
     const settings = engineSettings({ engineEnabled: true });
     let spawns = 0;
     const deps = fakeDeps({ "M\\m.gguf": "" }, {
@@ -407,6 +408,9 @@ describe("getEngine", () => {
   });
 
   it("retries the start after a failed one", async () => {
+    // The failed start clears the process-global slot (getEngine's catch), so
+    // the next call re-spawns — retry preserved across the slot.
+    resetEngineSingleton();
     const settings = engineSettings({ engineEnabled: true });
     let healthCalls = 0;
     const deps = fakeDeps({ "M\\m.gguf": "" }, {
