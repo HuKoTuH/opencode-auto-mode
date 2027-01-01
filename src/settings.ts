@@ -139,7 +139,13 @@ export interface AutoModeSettings {
   safetyLevel: SafetyLevel;
   /** Run reviews on the plugin's own llama-server instead of ctx.generate.text. */
   engineEnabled: boolean;
-  /** Emit the reviewer's reasoning via chat_template_kwargs.enable_thinking; false = thinking off, the strict+fast default for reviews. */
+  /**
+   * Emit the reviewer's reasoning via chat_template_kwargs.enable_thinking.
+   * Default false: the A/B on the shipped reviewer (training/eval.ts
+   * --thinking, 2027-01-01) puts thinking ON at 220/256 held-out vs 244/256
+   * off (-9.4pp, nuanced 38 vs 51) for 12.7x the completion tokens and 3.6x
+   * the wall clock. Off is also the configuration the GGUF trained in.
+   */
   engineThinking: boolean;
   /** llama.cpp build to download: cpu (default), cuda, or vulkan. */
   engineBackend: EngineBackend;
@@ -147,7 +153,11 @@ export interface AutoModeSettings {
   engineBinaryDir: string;
   /** Directory for downloaded GGUF models. Empty = <plugin>/engine/models. */
   engineModelsDir: string;
-  /** Which GGUF the engine serves. */
+  /**
+   * Which GGUF the engine serves. Default: the plugin's own fine-tuned
+   * reviewer preset (auto-mode-reviewer-0.6b), so a fresh install reviews on
+   * our 0.6B instead of a generic GGUF.
+   */
   engineModel: EngineModelChoice;
   /** Local port for llama-server. */
   enginePort: number;

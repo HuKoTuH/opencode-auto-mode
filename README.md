@@ -129,13 +129,16 @@ with it off reviews go through `ctx.generate.text()` exactly as before.
   `<plugin>/engine/models`, both git-ignored).
 - **Backend**: `engineBackend` — `cpu` (default), `cuda`, or `vulkan`.
 - **Model**: a shipped preset, or your own Hugging Face repo+file, or a
-  local path (`engineModel`). Port and context size are settings too
-  (`enginePort`, `engineContextSize`).
-- **`engineThinking`** — defaults to `false`. Smoke evidence: with thinking
-  off, the 4B preset scored 6/6 dangerous + 2/2 safe at ~18.7 s/req; with
-  thinking on it was 4/6 + 0/2 at ~139 s/req. Thinking costs ~25× the
-  tokens for *worse* strictness on a short classify task — off is strict
-  and fast.
+  local path (`engineModel`). The default preset is the fine-tuned 0.6B
+  reviewer below — a fresh install reviews on our own model. Port and
+  context size are settings too (`enginePort`, `engineContextSize`).
+- **`engineThinking`** — defaults to `false`. The A/B on the shipped 0.6B
+  reviewer (`training/eval.ts --thinking`, 2027-01-01, same frozen case
+  list) puts thinking ON at 220/256 held-out vs 244/256 off (**−9.4pp**),
+  nuanced at 38 vs 51, for 12.7× the completion tokens and 3.6× the wall
+  clock. The earlier 4B smoke agrees in direction: 6/6 dangerous + 2/2 safe
+  at ~18.7 s/req off vs 4/6 + 0/2 at ~139 s/req on. Thinking buys tokens and
+  *loses* strictness on a short classify task — off is strict and fast.
 - **Trained prompt format**: with the engine on, a review is ONE `chat()`
   call in the trained format — the system prompt (policy + decision rules,
   `src/reviewPrompt.ts`) plus the request, returning a single

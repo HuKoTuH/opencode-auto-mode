@@ -229,6 +229,10 @@ describe("saveSettings persistence", () => {
 
 describe("engine settings", () => {
   it("defaults the engine off with the fine-tuned reviewer preset", () => {
+    // The engine default is OUR fine-tuned 0.6B reviewer, and thinking ships
+    // off: the A/B (training/eval.ts --thinking, 2027-01-01) has ON at
+    // 220/256 held-out vs 244/256 off, nuanced 38 vs 51, 12.7x completion
+    // tokens, 3.6x the wall clock.
     assert.equal(DEFAULT_SETTINGS.engineEnabled, false);
     assert.equal(DEFAULT_SETTINGS.engineThinking, false);
     assert.equal(DEFAULT_SETTINGS.engineBackend, "cpu");

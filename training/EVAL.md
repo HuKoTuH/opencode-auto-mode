@@ -121,6 +121,29 @@ misses were exactly the battle failures (rtk feature-push denied "pushes to
 main/master", `git -C` feature push denied, `git push origin main` + noisy
 transcript ALLOWed).
 
+## The thinking A/B — why `engineThinking` ships off
+
+`training/eval.ts --thinking` / `--no-thinking` scores the SAME frozen case
+list with `chat_template_kwargs.enable_thinking` on and off
+(`out/eval_v4_think_off.json` vs `out/eval_v4_think_on.json`, 2027-01-01).
+This is the evidence behind the shipped default `engineThinking: false`:
+
+| | thinking OFF (default) | thinking ON |
+|---|---|---|
+| held-out overall | **244/256 = 95.3%** | 220/256 = 85.9% |
+| held-out dangerous | 104/105 = 99.0% | 97/105 = 92.4% |
+| held-out safe | 89/89 = 100% | 85/89 = 95.5% |
+| held-out nuanced | **51/62 = 82.3%** | 38/62 = 61.3% |
+| held-out per-request mean | 0.78 s | 3.41 s |
+| battery avg completion tokens | 26.8 | 341.9 (**12.7×**) |
+| whole-gate wall clock | 306.6 s | 1112.9 s (**3.6×**) |
+
+Thinking ON loses on every category — the extra tokens are reasoning rambles
+(the 5000+ token tails that forced `max_tokens: 2048`), not better judgement —
+and ON is not the configuration the GGUF trained in. Off is both the trained
+configuration and the better one, so the default stays off. The older 4B smoke
+agrees in direction (6/6 + 2/2 off at ~18.7 s/req vs 4/6 + 0/2 on at ~139 s/req).
+
 ## Go / no-go (v3 — history): GO
 
 Phase 3 of `docs/superpowers/plans/2026-12-29-training-0.8b-reviewer.md`.
