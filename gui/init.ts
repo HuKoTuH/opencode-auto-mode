@@ -492,21 +492,39 @@ export default plugin.defineWindow((ctx) => {
         icon: meta.icon,
         tone: meta.tone,
         title: `Авто-режим: ${modeLabel(mode)}`,
-        rows: MODE_ORDER.map((m) => {
-          const row = MODE_META[m];
-          return {
-            id: m,
-            label: row.label,
-            icon: row.icon,
-            tone: row.tone,
-            // The explanation rides in the host's muted row text (`detail`):
-            // every mode explains itself, no hover needed. The capsule above
-            // the menu already marks the current mode.
-            detail: row.detail,
-            run: () => setMode(props.sessionId, m),
-          };
-        }),
       };
+    },
+    // The popover is ours (the host owns the capsule and the frame): option
+    // rows with onPress, a `selected` mark on the current mode, and the FULL
+    // explanation as a hover tooltip (`help`) — the host-rendered `rows`
+    // truncated it to an ellipsis, which read as "hints are invisible".
+    renderMenu: (view: View, props: { sessionId: string; directory: string }) => {
+      const mode = modeCache.get(props.sessionId) ?? "auto";
+      return ui.col(
+        { gap: 2 },
+        MODE_ORDER.map((m) => {
+          const meta = MODE_META[m];
+          return ui.option(
+            {
+              key: m,
+              help: meta.detail,
+              helpSide: "right",
+              selected: m === mode,
+              cursor: "pointer",
+              onPress: view.Handler(() => setMode(props.sessionId, m)),
+            },
+            [
+              // The option's children stack vertically by default — wrap them
+              // in a row so icon + label + current mark sit on one line.
+              ui.row({ gap: 8, align: "center" }, [
+                ui.icon(meta.icon),
+                ui.text(meta.label),
+                m === mode ? ui.text("· текущий", { color: "text-weak" }) : null,
+              ]),
+            ],
+          );
+        }),
+      );
     },
   });
 
