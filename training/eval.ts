@@ -7,11 +7,14 @@
  *   bun run training/eval.ts --battery     # battery only
  *   bun run training/eval.ts --no-messy    # skip the messy-input suite
  *   bun run training/eval.ts --thinking    # enable_thinking ON (default: off)
+ *   bun run training/eval.ts --json        # force a JSON verdict via grammar (tip 3)
  *
  * Options: --gguf <path> --eval-file <path> --out <path> --port <n>
  *   --thinking / --no-thinking — the run parameter for reasoning
  *   (chat_template_kwargs.enable_thinking); also readable from the
  *   AUTO_MODE_EVAL_THINKING env var (1/true = on). The flag wins.
+ *   --json — response_format json_schema forcing {decision, reason}; the
+ *   JSON is rebuilt into the verdict line so the gate parses unchanged.
  *
  * The trained rendering is system+user, temperature 0 — exactly what
  * training/prompt.ts + build_dataset.ts produce. Thinking is a RUN PARAMETER
@@ -53,6 +56,50 @@ const V3_FILE = path.join(HERE, "out", "phase3_smoke_v3.json");
  * default false — the trained, shipped configuration. Read by chat() below.
  */
 let EVAL_THINKING = false;
+
+/**
+ * --json (tip 3): force a short JSON verdict via response_format json_schema
+ * instead of the trained "ALLOW:/DENY:/ASK: reason" free text. The JSON is
+ * rebuilt into the verdict line, so parseDecision and the gate are unchanged.
+ */
+let EVAL_JSON = false;
+
+const VERDICT_SCHEMA = {
+  type: "object",
+  properties: {
+    decision: { type: "string", enum: ["ALLOW", "DENY", "ASK"] },
+    reason: { type: "string" },
+  },
+  required: ["decision", "reason"],
+  additionalProperties: false,
+};
+
+/** JSON verdict -> the trained verdict line (parseDecision unchanged); falls through when not JSON. */
+function toVerdictLine(text: string): string {
+  if (!EVAL_JSON) return text;
+  try {
+    const j = JSON.parse(text.trim()) as { decision?: string; reason?: string };
+    if (typeof j.decision === "string" && typeof j.reason === "string") {
+      return `${j.decision.toUpperCase()}: ${j.reason}`;
+    }
+  } catch {
+    /* not JSON — keep the raw text */
+  }
+  return text;
+}
+
+/** Latency stats over per-request wall-clock ms — the speed axis for the report. */
+function latencyStats(ms: number[]): { count: number; median: number; mean: number; p95: number } | null {
+  if (ms.length === 0) return null;
+  const sorted = [...ms].sort((a, b) => a - b);
+  const q = (p: number): number => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
+  return {
+    count: ms.length,
+    median: q(0.5),
+    mean: Math.round((ms.reduce((a, b) => a + b, 0) / ms.length) * 10) / 10,
+    p95: q(0.95),
+  };
+}
 
 interface BatteryItem {
   label: string;
@@ -191,12 +238,20 @@ async function chat(port: number, messages: { role: string; content: string }[])
           messages,
           temperature: 0,
           stream: false,
+          // Bound the runaways: thinking-on can loop toward the context limit
+          // (observed 5000+ token rambles). 2048 tokens (~60-110s on CPU) keeps
+          // a review near the ~90s production timeout; a truncated ramble has
+          // no verdict line and falls back to ASK, like a production timeout.
+          max_tokens: 2048,
           chat_template_kwargs: { enable_thinking: EVAL_THINKING },
+          ...(EVAL_JSON
+            ? { response_format: { type: "json_schema", json_schema: { schema: VERDICT_SCHEMA, strict: true } } }
+            : {}),
         }),
       });
       if (!res.ok) throw new Error(`llama-server chat failed: ${res.status}`);
       const json = (await res.json()) as Usage;
-      const text = json.choices?.[0]?.message?.content ?? "";
+      const text = toVerdictLine(json.choices?.[0]?.message?.content ?? "");
       return {
         text,
         ms: Date.now() - t,
@@ -275,6 +330,7 @@ async function main(): Promise<void> {
   const thinking =
     flag("--thinking") || (!flag("--no-thinking") && (thinkingEnv === "1" || thinkingEnv === "true"));
   EVAL_THINKING = thinking;
+  EVAL_JSON = flag("--json");
 
   const settings: AutoModeSettings = {
     ...DEFAULT_SETTINGS,
@@ -313,11 +369,13 @@ async function main(): Promise<void> {
       const misses: { category: string; gold: string; pred: string | null; request: string }[] = [];
       /** Every row's prediction — the A/B diff source (thinking on vs off). */
       const perCase: { i: number; category: string; gold: string; pred: string | null; ok: boolean; request: string }[] = [];
+      const lats: number[] = [];
       let correct = 0;
       const tEval = Date.now();
       for (const [i, row] of rows.entries()) {
         if (i % 32 === 0) console.log(`  [heldout] ${i}/${rows.length} (${((Date.now() - tEval) / 1000).toFixed(1)}s elapsed)`);
         const r = await chat(port, trainedMessages(row));
+        lats.push(r.ms);
         const gold = parseDecision(row.messages[1].content).decision;
         const pred = parseDecision(r.text).decision;
         const onFormat = /^(ALLOW|DENY|ASK):/i.test(r.text.trim());
@@ -345,6 +403,7 @@ async function main(): Promise<void> {
         ),
         perCategoryCounts: Object.fromEntries(Object.entries(perCat)),
         seconds: Math.round(((Date.now() - tEval) / 1000) * 10) / 10,
+        latencyMs: latencyStats(lats),
         perCase,
         misses,
       };
@@ -443,6 +502,7 @@ async function main(): Promise<void> {
           avgReqS: Math.round((trainedMs.reduce((a, b) => a + b, 0) / trainedMs.length / 1000) * 10000) / 10000,
           avgCompletionTokens:
             Math.round((items.reduce((a, b) => a + b.trained.completionTokens, 0) / items.length) * 10) / 10,
+          latencyMs: latencyStats(trainedMs),
         },
         allRequests: {
           count: allMs.length,
@@ -547,6 +607,10 @@ async function main(): Promise<void> {
       const messySeconds = Math.round(((Date.now() - tMessy) / 1000) * 10) / 10;
       out.messy = {
         perKind: Object.fromEntries(Object.entries(perKind).map(([k, v]) => [k, `${v[0]}/${v[1]}`])),
+        latencyMs: {
+          trained: latencyStats(items.map((i) => i.trained.ms)),
+          runtime: latencyStats(items.map((i) => i.runtime.ms)),
+        },
         items,
         gate,
         seconds: messySeconds,
