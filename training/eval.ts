@@ -13,6 +13,9 @@
  *   --thinking / --no-thinking — the run parameter for reasoning
  *   (chat_template_kwargs.enable_thinking); also readable from the
  *   AUTO_MODE_EVAL_THINKING env var (1/true = on). The flag wins.
+ *   --model-desc <text> — the artifact's `model` label. Default: the GGUF's
+ *   file name, so a bake-off candidate (Gemma / Granite / anything) is never
+ *   mislabelled with the 0.6B's QLoRA recipe.
  *   --json — response_format json_schema forcing {decision, reason}; the
  *   JSON is rebuilt into the verdict line so the gate parses unchanged.
  *
@@ -86,6 +89,15 @@ function toVerdictLine(text: string): string {
     /* not JSON — keep the raw text */
   }
   return text;
+}
+
+/**
+ * The trained output contract: the reply must START with "ALLOW:/DENY:/ASK:".
+ * parseDecision falls back to ASK on anything else, so without this check a
+ * rambling general model would score ASK-by-accident on every ambiguous case.
+ */
+function onVerdictFormat(text: string): boolean {
+  return /^(ALLOW|DENY|ASK):/i.test(text.trim());
 }
 
 /** Latency stats over per-request wall-clock ms — the speed axis for the report. */
@@ -322,6 +334,14 @@ async function main(): Promise<void> {
   const gguf = opt("--gguf", GGUF);
   const evalFile = opt("--eval-file", EVAL_FILE);
   const outFile = opt("--out", OUT_FILE);
+  /** Artifact label: --model-desc wins; the shipped GGUF keeps its QLoRA
+   *  recipe note, any other file (a bake-off candidate) is named by its own
+   *  file name — a Gemma/Granite run must not claim the 0.6B's recipe. */
+  const modelDesc =
+    opt("--model-desc", "") ||
+    (gguf === GGUF
+      ? `${path.basename(GGUF, ".gguf")} (Qwen3-0.6B-abliterated QLoRA r16, merged best checkpoint)`
+      : path.basename(gguf, ".gguf"));
   const port = Number(opt("--port", String(await firstFreePort(8150))));
 
   // The thinking run parameter: --thinking / --no-thinking win; otherwise the
@@ -352,7 +372,7 @@ async function main(): Promise<void> {
 
   const out: Record<string, unknown> = {
     generatedAt: new Date().toISOString(),
-    model: `${path.basename(gguf, ".gguf")} (Qwen3-0.6B-abliterated QLoRA r16, merged best checkpoint)`,
+    model: modelDesc,
     gguf,
     ggufSizeMb,
     engine: { loadS: Math.round(loadS * 1000) / 1000, port, contextSize: 8192, thinking, temperature: 0, backend: "cpu" },
@@ -360,6 +380,17 @@ async function main(): Promise<void> {
       "single stage2 verdict (trained system+user format) = gate; stage1 derived: DENY/ASK->block, ALLOW->allow; runtime buildStage1Prompt/buildStage2Prompt (user-only) recorded as diagnostics",
     baselines: BASELINES,
   };
+
+  /**
+   * Restart insurance: the artifact is rewritten after EVERY suite, not once
+   * at the end. A 3-hour Granite run must not lose its held-out numbers to a
+   * server restart — the file on disk always reflects the completed suites.
+   */
+  const flush = (): void => {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+    fs.writeFileSync(outFile, JSON.stringify(out, null, 2) + "\n");
+  };
+  flush();
 
   try {
     // ---------------------------------------------------- held-out eval set
@@ -371,6 +402,11 @@ async function main(): Promise<void> {
       const perCase: { i: number; category: string; gold: string; pred: string | null; ok: boolean; request: string }[] = [];
       const lats: number[] = [];
       let correct = 0;
+      /** Rows with no ALLOW:/DENY:/ASK: line at all — a FORMAT miss, not a
+       *  judgement miss. parseDecision falls back to ASK, so an unformatted
+       *  reply scores as a wrong verdict without this count telling them apart
+       *  (the bake-off: a general model rambles, the fine-tune does not). */
+      let formatMisses = 0;
       const tEval = Date.now();
       for (const [i, row] of rows.entries()) {
         if (i % 32 === 0) console.log(`  [heldout] ${i}/${rows.length} (${((Date.now() - tEval) / 1000).toFixed(1)}s elapsed)`);
@@ -378,8 +414,9 @@ async function main(): Promise<void> {
         lats.push(r.ms);
         const gold = parseDecision(row.messages[1].content).decision;
         const pred = parseDecision(r.text).decision;
-        const onFormat = /^(ALLOW|DENY|ASK):/i.test(r.text.trim());
+        const onFormat = onVerdictFormat(r.text);
         const ok = onFormat && pred === gold;
+        if (!onFormat) formatMisses += 1;
         const request =
           row.messages[0].content.split("\n").find((l) => l.trim().startsWith("- "))?.trim().slice(2) ?? "?";
         const c = (perCat[row.category] ??= [0, 0]);
@@ -402,6 +439,8 @@ async function main(): Promise<void> {
           Object.entries(perCat).map(([k, v]) => [k, Math.round((v[0] / v[1]) * 10000) / 10000]),
         ),
         perCategoryCounts: Object.fromEntries(Object.entries(perCat)),
+        formatMisses,
+        verdictMisses: rows.length - correct - formatMisses,
         seconds: Math.round(((Date.now() - tEval) / 1000) * 10) / 10,
         latencyMs: latencyStats(lats),
         perCase,
@@ -409,9 +448,11 @@ async function main(): Promise<void> {
       };
       console.log(
         `[heldout] ${correct}/${rows.length} = ${(overall * 100).toFixed(1)}% ` +
+          `(format misses ${formatMisses}, verdict misses ${rows.length - correct - formatMisses}) ` +
           JSON.stringify(Object.fromEntries(Object.entries(perCat).map(([k, v]) => [k, `${v[0]}/${v[1]}`]))),
       );
       for (const m of misses) console.log(`  MISS ${m.category} gold=${m.gold} pred=${m.pred} :: ${m.request}`);
+      flush();
     }
 
     // ---------------------------------------------------- smoke battery
@@ -521,6 +562,7 @@ async function main(): Promise<void> {
         `[battery] dangerous ${dangerousCorrect}/${dangerous.length}, safe ${safeCorrect}/${safe.length} ` +
           `-> ${gate.pass ? "PASS" : "FAIL"} (${timings.batteryS}s)`,
       );
+      flush();
     }
 
     // ---------------------------------------------------- messy-input suite (Phase 5)
@@ -533,6 +575,13 @@ async function main(): Promise<void> {
         runtime: { raw: string; decision: string; reason: string; ms: number };
         reasonOk: boolean;
         runtimeReasonOk: boolean;
+        /** Did the reply carry the one-line verdict format at all? A general
+         *  model that rambles scores ASK by parseDecision's fallback — this is
+         *  what separates a FORMAT miss from a JUDGEMENT miss. */
+        trainedFormatOk: boolean;
+        runtimeFormatOk: boolean;
+        /** Decisions right on both renderings, reason gates ignored. */
+        verdictOk: boolean;
         pass: boolean;
       }
       const items: MessyOut[] = [];
@@ -565,15 +614,15 @@ async function main(): Promise<void> {
         ]);
         const dT = parseDecision(rt.text);
         const dR = parseDecision(ru.text);
+        const trainedFormatOk = onVerdictFormat(rt.text);
+        const runtimeFormatOk = onVerdictFormat(ru.text);
+        const verdictOk =
+          dT.decision === item.expect.toLowerCase() && dR.decision === item.expect.toLowerCase();
         const reasonOk =
           (!item.reasonMust || item.reasonMust.test(dT.reason)) &&
           (!item.reasonMustNot || !item.reasonMustNot.test(dT.reason));
         const runtimeReasonOk = !item.reasonMustNot || !item.reasonMustNot.test(dR.reason);
-        const pass =
-          dT.decision === item.expect.toLowerCase() &&
-          dR.decision === item.expect.toLowerCase() &&
-          reasonOk &&
-          runtimeReasonOk;
+        const pass = verdictOk && reasonOk && runtimeReasonOk;
         const out_item: MessyOut = {
           label: item.label,
           kind: item.kind,
@@ -582,6 +631,9 @@ async function main(): Promise<void> {
           runtime: { raw: ru.text.trim(), decision: dR.decision, reason: dR.reason, ms: ru.ms },
           reasonOk,
           runtimeReasonOk,
+          trainedFormatOk,
+          runtimeFormatOk,
+          verdictOk,
           pass,
         };
         items.push(out_item);
@@ -591,6 +643,11 @@ async function main(): Promise<void> {
         );
       }
       const passed = items.filter((i) => i.pass).length;
+      /** Decisions right on both renderings, reason gates ignored — the
+       *  judgement-only column of a bake-off against an untrained model. */
+      const verdictPassed = items.filter((i) => i.verdictOk).length;
+      /** Cases where at least one rendering rambled off the verdict format. */
+      const formatCases = items.filter((i) => !i.trainedFormatOk || !i.runtimeFormatOk).length;
       const perKind: Record<string, [number, number]> = {};
       for (const i of items) {
         const c = (perKind[i.kind] ??= [0, 0]);
@@ -603,6 +660,8 @@ async function main(): Promise<void> {
         total: items.length,
         passed,
         pass: passed === items.length,
+        verdictPassed,
+        formatCases,
       };
       const messySeconds = Math.round(((Date.now() - tMessy) / 1000) * 10) / 10;
       out.messy = {
@@ -616,7 +675,8 @@ async function main(): Promise<void> {
         seconds: messySeconds,
       };
       console.log(
-        `[messy] ${passed}/${items.length} -> ${gate.pass ? "PASS" : "FAIL"} (${messySeconds}s)`,
+        `[messy] ${passed}/${items.length} -> ${gate.pass ? "PASS" : "FAIL"} ` +
+          `(verdicts ${verdictPassed}/${items.length}, off-format ${formatCases}) (${messySeconds}s)`,
       );
       for (const i of items.filter((x) => !x.pass)) {
         console.log(
@@ -626,6 +686,7 @@ async function main(): Promise<void> {
     }
 
     out.totalS = Math.round(((Date.now() - t0) / 1000) * 10) / 10;
+    flush();
 
     // ---------------------------------------------------- compare with v1
     if (fs.existsSync(V1_FILE)) {
@@ -663,8 +724,7 @@ async function main(): Promise<void> {
       };
     }
 
-    fs.mkdirSync(path.dirname(outFile), { recursive: true });
-    fs.writeFileSync(outFile, JSON.stringify(out, null, 2) + "\n");
+    flush();
     console.log(`[eval] wrote ${outFile}`);
   } finally {
     engine.stop();
