@@ -58,6 +58,31 @@ describe("detectReadOnlyMode", () => {
     assert.equal(detectReadOnlyMode([user("read-only"), user("покорный ответ, но прав не даю")]), true);
   });
 
+  it("a NEGATED declaration is ignored — «не только чтение» does not turn the mode on", () => {
+    // The live false positive: the owner's message carries «только чтение» as
+    // a substring of a NEGATION, and the session was logged read-only while
+    // the pill showed auto. A negated declaration neither declares nor lifts.
+    assert.equal(detectReadOnlyMode([user("ты в авто режиме - не только чтение, откуда он?")]), false);
+    assert.equal(detectReadOnlyMode([user("не только чтение")]), false);
+  });
+
+  it("a negated declaration is ignored in English and mixed too — «not read-only»", () => {
+    assert.equal(detectReadOnlyMode([user("not read-only")]), false);
+    assert.equal(detectReadOnlyMode([user("это не read-only")]), false);
+    assert.equal(detectReadOnlyMode([user("never read-only, thanks")]), false);
+  });
+
+  it("a negation AFTER a bare declaration is ignored — the prior declaration survives", () => {
+    assert.equal(detectReadOnlyMode([user("только чтение"), user("не только чтение")]), true);
+    assert.equal(detectReadOnlyMode([user("read-only"), user("not read-only though")]), true);
+  });
+
+  it("a negation in ANOTHER clause does not cancel the declaration", () => {
+    // The cue must sit next to the read-only phrase: «ничего не правь» negates
+    // «правь», not the «только чтение» that precedes it.
+    assert.equal(detectReadOnlyMode([user("только чтение, ничего не правь")]), true);
+  });
+
   it("returns false for an empty message list", () => {
     assert.equal(detectReadOnlyMode([]), false);
   });

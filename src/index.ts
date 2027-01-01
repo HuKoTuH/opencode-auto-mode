@@ -274,7 +274,7 @@ export async function evaluate(
     deps.modeOverride !== undefined ? deps.modeOverride : detected ? "read-only" : "auto";
   const readOnly = mode === "read-only";
   if (readOnly) {
-    log.log(`session mode: read-only (${deps.modeOverride !== undefined ? "explicit override" : "user-declared"})`);
+    log.log(`session mode: read-only (${deps.modeOverride !== undefined ? "explicit override" : "detected"})`);
   } else if (mode === "all-edits") {
     log.log("session mode: all-edits (explicit override) — edits allowed anywhere");
   }
