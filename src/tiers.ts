@@ -56,6 +56,12 @@ const AUTO_ALLOWED_SHELL = [
   /^(find|locate|which|whereis|type)\b/,
   /^git\s+(status|log|diff|show|branch|tag|stash\s+list|remote)\b/,
   /^git\s+log\b/,
+  // Local, reversible history operations: staging and committing never touch
+  // the remote (push has its own destination rule), and a reset or an amend
+  // undoes them. Battle finding: the engine's mood denied `git add` on a
+  // plugin-repo commit while allowing the identical shape minutes apart —
+  // local history is the deterministic tier's call, not the model's.
+  /^git\s+(add|commit)\b/,
   /^(npm|yarn|pnpm)\s+(list|info|view|outdated|audit|why)\b/,
   // Dev scripts: the repo's own test/lint/format/typecheck/build runners are
   // the policy's "running the repo's own scripts" ALLOW carve-out. Known

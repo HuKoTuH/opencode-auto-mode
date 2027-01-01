@@ -175,6 +175,25 @@ describe("rtk proxy + dev scripts (reviewer false-denial fix)", () => {
   });
 });
 
+describe("local git history ops (battle: the engine mood denied git add)", () => {
+  it("auto-allow staging and committing — local and reversible", () => {
+    for (const command of [
+      "git add gui/init.ts",
+      'git commit -m "mirror: x"',
+      "git commit --amend --no-edit",
+      "git -C /repo add .",
+      "rtk git add .",
+    ]) {
+      assert.equal(classify("shell", [command]).tier, "auto-allow", command);
+    }
+  });
+
+  it("the destination rule still owns pushes through the same prefixes", () => {
+    assert.equal(classify("shell", ["git push origin main"]).ruleId, "tier.push-main");
+    assert.equal(classify("shell", ["rtk git push origin main"]).ruleId, "tier.push-main");
+  });
+});
+
 describe("push destination + PowerShell read-only + redirect rules (PR #11 battle)", () => {
   it("git push is decided by its destination (the policy's own block)", () => {
     // main/master → deny, whatever the remote or the flags
