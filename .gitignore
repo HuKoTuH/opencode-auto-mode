@@ -7,3 +7,6 @@ decisions.jsonl
 training/out/
 training/__pycache__/
 unsloth_compiled_cache/
+
+# private work docs (checklists, plans kept local)
+docs/WORKPLAN.md
