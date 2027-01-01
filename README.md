@@ -174,7 +174,7 @@ the frozen held-out set — 99.0% dangerous / 100% safe /
 targets the live-session failure mode (transcript noise read as the action —
 "push lands on main/master" on a plain `git status`): **35/37** on the
 37-case messy-input suite (v3: 30/37), on both the trained and the runtime
-rendering.
+rendering. Bench methodology (suite, protocol, ship rules, artifact conventions): [training/BENCH.md](training/BENCH.md). Register of every run: [training/RESULTS.md](training/RESULTS.md).
 
 - **How it was trained**: [`training/`](training/) builds the dataset, runs
   QLoRA, and gates the export —

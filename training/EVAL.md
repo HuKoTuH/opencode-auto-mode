@@ -7,6 +7,9 @@ QLoRA r16/α32 on `haddockaihamburg/Qwen3-0.6B-abliterated`, merged from
 `checkpoint-243`) lives in the scratch mirror's `training/out/` and in the HF repo
 history; the v4 GGUF replaced it on HF under the same file name (preset id stable).
 
+Bench methodology (suite, protocol, ship rules, artifact conventions):
+[BENCH.md](BENCH.md) · register of every run: [RESULTS.md](RESULTS.md).
+
 ## v4 — Phase 5 retrain (current gate)
 
 **Go / no-go: GO** — battery 6/6 + 2/2, held-out nuanced 82.3%
