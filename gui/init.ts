@@ -186,33 +186,43 @@ function modeLabel(mode: SessionMode): string {
   }
 }
 
+/** A mode's icon plus how it is colored: a `Tone` status color, or an explicit
+ * `Color` token when no tone fits. The host's Tone union has exactly four
+ * members ("success" | "warning" | "danger" | "accent") and NO neutral one, so
+ * the calmest mode (read-only) is drawn with `icon-weak` instead — the closest
+ * thing to "no color" the palette offers. */
+interface ModeIcon {
+  name: IconName;
+  tone?: Tone;
+  color?: Color;
+}
+
 /** Per-mode capsule icon/tone + the row explanation (the TUI mirrors these
  * in MODE_DESCRIPTIONS; the window half stays self-contained, like the
  * settings mirror). The row `detail` carries the explanation — always
- * visible, no hover needed. */
-const MODE_META: Record<SessionMode, { label: string; icon: IconName; tone: Tone; detail: string }> = {
+ * visible, no hover needed.
+ *
+ * The colors read as a permission heat scale, coolest to hottest:
+ * read-only grey → auto accent → all-edits success → full-access danger. */
+const MODE_META: Record<SessionMode, { label: string; icon: ModeIcon; detail: string }> = {
   "read-only": {
     label: "Только чтение",
-    icon: "eye-off",
-    tone: "warning",
+    icon: { name: "eye", color: "icon-weak" },
     detail: "запись закрыта — правки отклоняются",
   },
   auto: {
     label: "Авто",
-    icon: "circle-check",
-    tone: "success",
+    icon: { name: "circle-check", tone: "accent" },
     detail: "ревьюер 0.6B решает каждый запрос",
   },
   "all-edits": {
     label: "Все правки",
-    icon: "edit",
-    tone: "accent",
+    icon: { name: "edit", tone: "success" },
     detail: "правки разрешены везде; остальное решает ревьюер",
   },
   "full-access": {
     label: "Полный доступ",
-    icon: "globe",
-    tone: "accent",
+    icon: { name: "globe", tone: "danger" },
     detail: "гейт выключен — всё проходит без ревьюера",
   },
 };
@@ -489,8 +499,8 @@ export default plugin.defineWindow((ctx) => {
       const meta = MODE_META[mode];
       return {
         label: modeLabel(mode),
-        icon: meta.icon,
-        tone: meta.tone,
+        icon: meta.icon.name,
+        tone: meta.icon.tone,
         title: `Авто-режим: ${modeLabel(mode)}`,
       };
     },
@@ -498,28 +508,55 @@ export default plugin.defineWindow((ctx) => {
     // rows with onPress, a `selected` mark on the current mode, and the FULL
     // explanation as a hover tooltip (`help`) — the host-rendered `rows`
     // truncated it to an ellipsis, which read as "hints are invisible".
+    //
+    // Each row is a padded, rounded, hoverable tile: owner's complaint was a
+    // flat sheet of same-size same-color lines. Colour comes from the mode's
+    // icon (a permission heat scale, see MODE_META), size and weight from the
+    // label, and the quiet meta (the «· текущий» mark, the explanation) from
+    // `text-weak` at a smaller size — hierarchy instead of one uniform block.
     renderMenu: (view: View, props: { sessionId: string; directory: string }) => {
       const mode = modeCache.get(props.sessionId) ?? "auto";
       return ui.col(
-        { gap: 2 },
+        { gap: 4 },
         MODE_ORDER.map((m) => {
           const meta = MODE_META[m];
+          const current = m === mode;
           return ui.option(
             {
               key: m,
               help: meta.detail,
               helpSide: "right",
-              selected: m === mode,
+              selected: current,
               cursor: "pointer",
+              // The tile shape: breathing room, rounded corners, and a fill
+              // that appears under the pointer (or stays, when selected).
+              pad: 10,
+              radius: 8,
+              hover: "surface-hover",
+              press: "surface-press",
+              fill: current ? "surface-selected" : undefined,
               onPress: view.Handler(() => setMode(props.sessionId, m)),
             },
             [
-              // The option's children stack vertically by default — wrap them
-              // in a row so icon + label + current mark sit on one line.
-              ui.row({ gap: 8, align: "center" }, [
-                ui.icon(meta.icon),
-                ui.text(meta.label),
-                m === mode ? ui.text("· текущий", { color: "text-weak" }) : null,
+              // The option's children stack vertically by default — the icon
+              // and the text column sit in a row so they stay aligned, and the
+              // text column stacks the label over the explanation.
+              ui.row({ gap: 10, align: "start" }, [
+                ui.icon(meta.icon.name, { size: 18, tone: meta.icon.tone, color: meta.icon.color }),
+                ui.col(
+                  { gap: 2, grow: 1 },
+                  [
+                    ui.row({ gap: 6, align: "center" }, [
+                      ui.text(meta.label, {
+                        size: 14,
+                        weight: "medium",
+                        color: current ? "text-strong" : "text-base",
+                      }),
+                      current ? ui.text("· текущий", { size: 12, color: "text-weak" }) : null,
+                    ]),
+                    ui.text(meta.detail, { size: 12, color: "text-weak" }),
+                  ],
+                ),
               ]),
             ],
           );
