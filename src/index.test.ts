@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, settings, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
 import { getEngine, stopEngine, resetEngineSingleton, type EngineDeps, type EngineHandle } from "./engine.js";
 import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
@@ -720,6 +720,8 @@ describe("evaluate guard order (floor → secret → tier)", () => {
 
   it("the secret guard beats the tier auto-deny (sudo + .env blocks on the secret rule)", async () => {
     const { dir, file } = tempLog();
+    const prevSecret = settings.secretProtection;
+    settings.secretProtection = true;
     try {
       const event = await evaluateShell("s-order-2", "sudo cat .env", file);
       assert.equal(event.effect, "deny");
@@ -727,12 +729,15 @@ describe("evaluate guard order (floor → secret → tier)", () => {
       const [entry] = readDecisionLog(file);
       assert.equal(entry.ruleId, "secret.dotenv");
     } finally {
+      settings.secretProtection = prevSecret;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("the secret guard beats tier-auto-allow (cat .env is a safe read-only command)", async () => {
     const { dir, file } = tempLog();
+    const prevSecret = settings.secretProtection;
+    settings.secretProtection = true;
     try {
       const event = await evaluateShell("s-order-3", "cat .env", file);
       assert.equal(event.effect, "deny");
@@ -740,6 +745,7 @@ describe("evaluate guard order (floor → secret → tier)", () => {
       const [entry] = readDecisionLog(file);
       assert.equal(entry.ruleId, "secret.dotenv");
     } finally {
+      settings.secretProtection = prevSecret;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -928,6 +934,8 @@ describe("four session modes (all-edits, full-access)", () => {
 
   it("all-edits keeps the floor and the secret guard: dangerous edits still deny", async () => {
     const [file, cleanup] = tmpDecisionFile();
+    const prevSecret = settings.secretProtection;
+    settings.secretProtection = true;
     try {
       const floor = await evaluateEvent("s-ae-floor", "edit", ["/etc/passwd"], "all-edits", file);
       assert.equal(floor.event.effect, "deny");
@@ -936,6 +944,7 @@ describe("four session modes (all-edits, full-access)", () => {
       for (const entry of readDecisionLog(file)) {
         assert.equal(entry.mode, "all-edits");
       }
+      settings.secretProtection = prevSecret;
     } finally {
       cleanup();
     }
@@ -1176,5 +1185,159 @@ describe("warmStartEngine (engine lifecycle)", () => {
     assert.equal(spawns, 1);
     assert.ok(handles.every((h) => h === handles[0]));
     await stopEngine();
+  });
+});
+
+describe("engine review observability (task #10)", () => {
+  // One llama-server slot: a review that reaches the engine must say what the
+  // queue looked like when it arrived and which enable_thinking flag the
+  // engine actually sent — so a hang reads as "queued behind a busy engine"
+  // instead of "engine stuck", and a live window is attributable to the
+  // thinking configuration without inference.
+  function capturingLog() {
+    const lines: string[] = [];
+    const records: Array<{ label: string; value: Record<string, unknown> }> = [];
+    return {
+      lines,
+      records,
+      logger: {
+        log: (message: string) => {
+          lines.push(message);
+        },
+        logJSON: (label: string, value: unknown) => {
+          records.push({ label, value: (value ?? {}) as Record<string, unknown> });
+        },
+      },
+    };
+  }
+
+  /** Engine deps that REUSE a server: the port probe answers healthy, no spawn. */
+  function reusedEngineDeps(): EngineDeps {
+    return {
+      existsSync: () => true,
+      mkdirSync: () => {},
+      download: async () => {},
+      rename: () => {},
+      extract: async () => {},
+      spawn: () => ({ kill: () => {} }),
+      health: async () => {},
+      probe: async () => true,
+      readLock: () => undefined,
+      writeLock: () => {},
+      removeLock: () => {},
+      pidAlive: () => true,
+      log: () => {},
+    };
+  }
+
+  const ctx = {
+    session: {
+      get: async () => ({ location: { directory: "/repo" } }),
+      context: async () => [] as unknown[],
+    },
+    generate: { text: async () => ({ text: "ALLOW: host" }) },
+  };
+
+  function fetchEvent(sessionID: string): Evaluation {
+    return { sessionID, action: "webfetch", resources: ["https://example.com/x"], effect: "ask" };
+  }
+
+  function evaluateDeps(file: string) {
+    return {
+      reviewerModel: undefined,
+      reviewScope: "all" as const,
+      policy: defaultPolicy(),
+      allowInProjectEdits: true,
+      file,
+    };
+  }
+
+  it("logs the queue state and the enable_thinking flag with every engine review", async () => {
+    await stopEngine();
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = true;
+    const handle = await getEngine(settings, () => {}, reusedEngineDeps());
+    assert.ok(handle);
+    const originalFetch = globalThis.fetch;
+    let sentThinking: boolean | undefined;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        chat_template_kwargs?: { enable_thinking?: boolean };
+      };
+      sentThinking = body.chat_template_kwargs?.enable_thinking;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ALLOW: in-project edit" } }] }));
+    }) as typeof fetch;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-queue-"));
+    const file = path.join(dir, "decisions.jsonl");
+    const cap = capturingLog();
+    try {
+      const event = fetchEvent("s-queue-log");
+      await evaluate(ctx, event, evaluateDeps(file), cap.logger);
+      const row = cap.records.find((r) => r.label === "engine review");
+      assert.ok(row, "the engine review must log its observability record");
+      assert.equal(row.value.enableThinking, settings.engineThinking);
+      assert.equal(row.value.route, "engine");
+      assert.equal(row.value.reason, undefined);
+      // An idle engine, no reviews ahead: nothing queued behind it.
+      assert.deepEqual(
+        { ahead: row.value.ahead, inFlight: row.value.inFlight, waitedMs: row.value.waitedMs },
+        { ahead: 0, inFlight: 0, waitedMs: 0 },
+      );
+      // The logged flag is the flag the engine actually received.
+      assert.equal(sentThinking, settings.engineThinking);
+      assert.equal(event.effect, "allow");
+    } finally {
+      globalThis.fetch = originalFetch;
+      settings.engineEnabled = prevEnabled;
+      await stopEngine();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a review arriving into a busy engine is routed to the host reviewer", async () => {
+    await stopEngine();
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = true;
+    const handle = await getEngine(settings, () => {}, reusedEngineDeps());
+    assert.ok(handle);
+    const originalFetch = globalThis.fetch;
+    // Gate the engine chat: review 1 holds the single slot while review 2
+    // arrives — the field case that used to stack 90 s timeouts.
+    let releaseFetch: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    globalThis.fetch = (async (_url: string, _init?: RequestInit) => {
+      await gate;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ALLOW: gated" } }] }));
+    }) as typeof fetch;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-busy-"));
+    const capA = capturingLog();
+    const capB = capturingLog();
+    try {
+      const first = evaluate(ctx, fetchEvent("s-busy-1"), evaluateDeps(path.join(dir, "a.jsonl")), capA.logger);
+      // Let review 1 take the slot before review 2 arrives.
+      await new Promise((resolve) => setImmediate(resolve));
+      const second = evaluate(ctx, fetchEvent("s-busy-2"), evaluateDeps(path.join(dir, "b.jsonl")), capB.logger);
+      await new Promise((resolve) => setImmediate(resolve));
+      releaseFetch?.();
+      await Promise.all([first, second]);
+
+      const rowA = capA.records.find((r) => r.label === "engine review");
+      const rowB = capB.records.find((r) => r.label === "engine review");
+      assert.equal(rowA?.value.route, "engine");
+      assert.equal(rowB?.value.route, "host");
+      assert.equal(rowB?.value.reason, "busy");
+      assert.equal(rowB?.value.inFlight, 1, "the slot was occupied when it arrived");
+      assert.ok(
+        capB.lines.some((line) => line.includes("host reviewer")),
+        "the host fall-through is logged",
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      settings.engineEnabled = prevEnabled;
+      await stopEngine();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

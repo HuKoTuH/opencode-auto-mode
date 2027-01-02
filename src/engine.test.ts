@@ -625,3 +625,184 @@ describe("getEngine", () => {
     await stopEngine();
   });
 });
+
+import {
+  createEngineQueue,
+  attemptTimeoutMs,
+  routeEngineReview,
+  engineReviewRecord,
+  type EngineQueueArrival,
+  type EngineReviewBudget,
+} from "./engine.js";
+
+/** Yield the event loop so a queued microtask (the queue's chain link) runs. */
+const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+function arrival(over: Partial<EngineQueueArrival> = {}): EngineQueueArrival {
+  return { queuedAt: 1_000, ahead: 0, behind: 0, inFlight: 0, waitedMs: 0, ...over };
+}
+
+function budget(over: Partial<EngineReviewBudget> = {}): EngineReviewBudget {
+  return { totalMs: 120_000, attemptTimeoutMs: 90_000, startedAt: 0, ...over };
+}
+
+describe("createEngineQueue (queue observability)", () => {
+  it("serializes reviews and reports depth + slot occupancy", async () => {
+    const queue = createEngineQueue();
+    let releaseFirst: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const first = queue.run(() => gate);
+    const second = queue.run(async () => "second");
+    await tick();
+    // One review holds the single slot, one waits behind it.
+    assert.deepEqual(queue.state(), { queued: 1, inFlight: 1 });
+    releaseFirst?.();
+    await first;
+    assert.equal(await second, "second");
+    assert.deepEqual(queue.state(), { queued: 0, inFlight: 0 });
+  });
+
+  it("tells a queued review from an idle one: ahead, slot occupancy, wait", async () => {
+    const queue = createEngineQueue();
+    const seen: EngineQueueArrival[] = [];
+    let releaseFirst: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    // Review 1 arrives into an IDLE engine.
+    const first = queue.run(() => gate, { onAdmit: (a) => seen.push(a) });
+    await tick();
+    // Review 2 arrives while the slot is occupied: the engine was busy.
+    const second = queue.run(async () => "second", { onAdmit: (a) => seen.push(a) });
+    await tick();
+    // Review 3 arrives with reviews stacked ahead of it.
+    const third = queue.run(async () => "third", { onAdmit: (a) => seen.push(a) });
+    await tick();
+
+    // The arrival report fires at admission, so let the queue drain first.
+    releaseFirst?.();
+    await Promise.all([first, second, third]);
+
+    assert.equal(seen[0].ahead, 0);
+    assert.equal(seen[0].inFlight, 0);
+    assert.equal(seen[1].ahead, 0);
+    assert.equal(seen[1].inFlight, 1, "the slot was already serving");
+    assert.equal(seen[2].ahead, 1, "a review was ahead of it when it arrived");
+    assert.ok(seen[2].waitedMs >= seen[1].waitedMs);
+    assert.ok(seen[0].queuedAt <= seen[2].queuedAt);
+    assert.deepEqual(queue.state(), { queued: 0, inFlight: 0 });
+  });
+
+  it("serialize:false runs concurrently — the second-slot path", async () => {
+    const queue = createEngineQueue();
+    let running = 0;
+    let peak = 0;
+    const one = async (): Promise<void> => {
+      running++;
+      peak = Math.max(peak, running);
+      await tick();
+      running--;
+    };
+    await Promise.all([queue.run(one, { serialize: false }), queue.run(one, { serialize: false })]);
+    assert.equal(peak, 2);
+  });
+
+  it("a rejected review does not wedge the queue", async () => {
+    const queue = createEngineQueue();
+    await assert.rejects(() =>
+      queue.run(async () => {
+        throw new Error("boom");
+      }),
+    );
+    assert.equal(await queue.run(async () => "next"), "next");
+    assert.deepEqual(queue.state(), { queued: 0, inFlight: 0 });
+  });
+});
+
+describe("routeEngineReview (busy escalation)", () => {
+  it("an idle engine with budget left runs on the engine", () => {
+    assert.deepEqual(routeEngineReview(arrival(), budget(), 0), { route: "engine" });
+  });
+
+  it("a review that arrived into a busy engine escalates to the host path", () => {
+    // Queue non-empty: reviews were stacked ahead of it.
+    assert.deepEqual(routeEngineReview(arrival({ ahead: 1 }), budget(), 0), {
+      route: "host",
+      reason: "busy",
+    });
+    // Slot occupied: the engine was already serving someone.
+    assert.deepEqual(routeEngineReview(arrival({ inFlight: 1 }), budget(), 0), {
+      route: "host",
+      reason: "busy",
+    });
+  });
+
+  it("a spent budget escalates even on an idle engine", () => {
+    const spent = budget({ totalMs: 100, startedAt: 0 });
+    assert.deepEqual(routeEngineReview(arrival(), spent, 100), { route: "host", reason: "budget" });
+    assert.deepEqual(routeEngineReview(arrival(), spent, 5_000), { route: "host", reason: "budget" });
+  });
+
+  it("the queue wait counts against the budget (startedAt is the enqueue)", () => {
+    // Enqueued 100 s ago into a 120 s budget: still the engine, but only 20 s
+    // of attempt left instead of the full 90 s timeout.
+    const b = budget({ totalMs: 120_000, startedAt: 0 });
+    assert.deepEqual(routeEngineReview(arrival({ queuedAt: 0, waitedMs: 100_000 }), b, 100_000), {
+      route: "engine",
+    });
+    assert.equal(attemptTimeoutMs(b, 100_000), 20_000);
+  });
+
+  it("no arrival info (a seam calling the engine path directly) runs on the engine", () => {
+    assert.deepEqual(routeEngineReview(undefined, budget(), 0), { route: "engine" });
+  });
+});
+
+describe("attemptTimeoutMs (queue-aware budget)", () => {
+  it("clamps the per-attempt timeout to the budget left, never negative", () => {
+    const b = budget({ totalMs: 120_000, attemptTimeoutMs: 90_000, startedAt: 0 });
+    assert.equal(attemptTimeoutMs(b, 0), 90_000, "fresh review: the configured timeout");
+    assert.equal(attemptTimeoutMs(b, 30_000), 90_000, "still above the clamp");
+    assert.equal(attemptTimeoutMs(b, 100_000), 20_000, "clamped to what is left");
+    assert.equal(attemptTimeoutMs(b, 120_000), 0, "spent");
+    assert.equal(attemptTimeoutMs(b, 400_000), 0, "never negative");
+  });
+});
+
+describe("engineReviewRecord (per-review thinking + queue log)", () => {
+  it("carries the enable_thinking flag the engine actually used", () => {
+    const off = engineReviewRecord({ ...DEFAULT_SETTINGS, engineThinking: false }, undefined, {
+      route: "engine",
+    });
+    const on = engineReviewRecord({ ...DEFAULT_SETTINGS, engineThinking: true }, undefined, {
+      route: "engine",
+    });
+    assert.equal(off.enableThinking, false);
+    assert.equal(on.enableThinking, true);
+    assert.equal(off.route, "engine");
+    assert.equal(off.reason, undefined);
+    // No queue info (a review that did not come through the queue) still logs.
+    assert.deepEqual(
+      { ahead: off.ahead, inFlight: off.inFlight, waitedMs: off.waitedMs },
+      { ahead: 0, inFlight: 0, waitedMs: 0 },
+    );
+  });
+
+  it("carries the route reason and the queue state the review arrived into", () => {
+    const record = engineReviewRecord(
+      { ...DEFAULT_SETTINGS },
+      arrival({ ahead: 2, inFlight: 1, waitedMs: 4_321 }),
+      { route: "host", reason: "busy" },
+    );
+    assert.deepEqual(record, {
+      enableThinking: false,
+      route: "host",
+      reason: "busy",
+      ahead: 2,
+      inFlight: 1,
+      waitedMs: 4_321,
+    });
+  });
+});

@@ -7,10 +7,13 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_SETTINGS,
   ENGINE_PRESETS,
+  ONE_LINE_VERDICT_PRESET_ID,
+  applyThinkingGuard,
   loadSettings,
   loadSettingsDetailed,
   saveSettings,
   variantForMode,
+  type AutoModeSettings,
   type SettingsLoadResult,
 } from "./settings.js";
 
@@ -242,6 +245,12 @@ describe("engine settings", () => {
     });
     assert.equal(DEFAULT_SETTINGS.enginePort, 8123);
     assert.equal(DEFAULT_SETTINGS.engineContextSize, 8192);
+    // Task #10: the review's wall budget. 120 s is ~10x the observed median
+    // review (6-12 s in hot windows) and well under the old worst case
+    // (3 x 90 s per-attempt timeouts + delays), so a healthy engine is never
+    // cut short while a backed-up one cannot stack three full timeouts.
+    assert.equal(DEFAULT_SETTINGS.engineReviewBudgetMs, 120_000);
+    assert.ok(DEFAULT_SETTINGS.engineReviewBudgetMs > DEFAULT_SETTINGS.reviewTimeoutMs);
   });
 
   it("ships the fine-tuned auto-mode reviewer preset (the default)", () => {
@@ -278,6 +287,105 @@ describe("engine settings", () => {
     assert.ok(tiny);
     assert.equal(tiny.repo, "DavidAU/Qwen3-Zero-Coder-Reasoning-V2-0.8B-NEO-EX-GGUF");
     assert.ok(tiny.file.endsWith("Q4_K_M-imat.gguf"));
+  });
+});
+
+describe("thinking guard (0.6B one-line preset, task #10)", () => {
+  // The GGUF is trained on the one-line ALLOW/DENY/ASK format; thinking
+  // breaks the contract (A/B: -9.4 pp held-out, 3.6x wall). The guard forces
+  // it off at settings merge and REPORTS the override, because the machine
+  // once carried engineThinking=true against a shipped default of false.
+  function tempFile(content: string): { file: string; dir: string } {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-settings-guard-"));
+    const file = path.join(dir, "auto-mode-settings.json");
+    fs.writeFileSync(file, content);
+    return { dir, file };
+  }
+
+  it("forces engineThinking off for the fine-tuned preset and logs the override", () => {
+    const guarded = applyThinkingGuard({
+      ...DEFAULT_SETTINGS,
+      engineThinking: true,
+      engineModel: { kind: "preset", presetId: ONE_LINE_VERDICT_PRESET_ID },
+    });
+    assert.equal(guarded.settings.engineThinking, false);
+    assert.equal(guarded.overrides.length, 1);
+    assert.match(guarded.overrides[0], /thinking forced off for the auto-mode-reviewer-0\.6b preset/);
+    assert.match(guarded.overrides[0], /trained on one-line verdicts/);
+    // The input object is not mutated — the guard returns a new settings.
+    const pinned: AutoModeSettings = {
+      ...DEFAULT_SETTINGS,
+      engineThinking: true,
+      engineModel: { kind: "preset", presetId: ONE_LINE_VERDICT_PRESET_ID },
+    };
+    applyThinkingGuard(pinned);
+    assert.equal(pinned.engineThinking, true, "the caller's object is untouched");
+  });
+
+  it("leaves other presets and an already-off flag alone", () => {
+    for (const engineThinking of [true, false]) {
+      const guarded = applyThinkingGuard({
+        ...DEFAULT_SETTINGS,
+        engineThinking,
+        engineModel: { kind: "hf", repo: "a/b", file: "c.gguf" },
+      });
+      assert.equal(guarded.settings.engineThinking, engineThinking);
+      assert.deepEqual(guarded.overrides, []);
+    }
+    const alreadyOff = applyThinkingGuard({
+      ...DEFAULT_SETTINGS,
+      engineThinking: false,
+      engineModel: { kind: "preset", presetId: ONE_LINE_VERDICT_PRESET_ID },
+    });
+    assert.deepEqual(alreadyOff.overrides, []);
+  });
+
+  it("the merge applies the guard to a file that pinned thinking on", () => {
+    const { dir, file } = tempFile(
+      JSON.stringify({
+        engineEnabled: true,
+        engineThinking: true,
+        engineModel: { kind: "preset", presetId: ONE_LINE_VERDICT_PRESET_ID },
+      }),
+    );
+    try {
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.posture, "ready");
+      assert.equal(result.settings.engineThinking, false);
+      assert.equal(result.overrides.length, 1);
+      assert.match(result.overrides[0], /thinking forced off/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a general model keeps its thinking setting — no override", () => {
+    const { dir, file } = tempFile(
+      JSON.stringify({
+        engineEnabled: true,
+        engineThinking: true,
+        engineModel: { kind: "preset", presetId: "defiant-fable-4b-q4-km" },
+      }),
+    );
+    try {
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.settings.engineThinking, true);
+      assert.deepEqual(result.overrides, []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a wrong-typed review budget degrades the file", () => {
+    const { dir, file } = tempFile(JSON.stringify({ engineReviewBudgetMs: "fast" }));
+    try {
+      const result = loadSettingsDetailed({ file, warn: () => {} });
+      assert.equal(result.posture, "degraded");
+      assert.match(result.reason ?? "", /engineReviewBudgetMs/);
+      assert.equal(result.settings.engineReviewBudgetMs, DEFAULT_SETTINGS.engineReviewBudgetMs);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

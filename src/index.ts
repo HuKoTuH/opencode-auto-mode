@@ -21,7 +21,19 @@ import {
 } from "./settings.js";
 import { AutoMode, SESSION_MODES, type SessionMode } from "./rpc.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
-import { getEngine, stopEngine, PLUGIN_ROOT, type EngineDeps, type EngineHandle } from "./engine.js";
+import {
+  getEngine,
+  stopEngine,
+  PLUGIN_ROOT,
+  createEngineQueue,
+  routeEngineReview,
+  attemptTimeoutMs,
+  engineReviewRecord,
+  type EngineDeps,
+  type EngineHandle,
+  type EngineQueueArrival,
+  type EngineReviewBudget,
+} from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import {
   buildStage1Prompt,
@@ -40,7 +52,10 @@ import {
 // A missing/broken file degrades to DEFAULT_SETTINGS with one stderr warning
 // (loadSettingsDetailed) — it never locks the agent out.
 const settingsResult = loadSettingsDetailed();
-const settings = settingsResult.settings;
+/** Exported as a TEST SEAM: the guard-order tests flip `secretProtection`
+ * around it — the settings file is gitignored and differs per machine (the
+ * owner's local copy may carry false while a clean clone gets the default). */
+export const settings = settingsResult.settings;
 const REVIEW_TIMEOUT_MS = settings.reviewTimeoutMs;
 const CONTEXT_TIMEOUT_MS = settings.contextTimeoutMs;
 const MAX_REVIEW_ATTEMPTS = settings.maxReviewAttempts;
@@ -59,16 +74,11 @@ const sessionInfoCache = new Map<string, SessionInfo>();
 // asks queue behind each other instead of saturating the server and blowing
 // the per-attempt timeout (observed: four skill-load reviews fired within
 // 15 ms all timed out at 30 s, while serial reviews finished in 2-4 s).
-let reviewQueue: Promise<void> = Promise.resolve();
-
-function serializeReview<T>(run: () => Promise<T>): Promise<T> {
-  const result = reviewQueue.then(run, run);
-  reviewQueue = result.then(
-    () => {},
-    () => {},
-  );
-  return result;
-}
+// The queue also REPORTS itself (task #10): every review carries what the
+// queue knew about it on arrival, which the engine path logs and the busy
+// check uses to route a contended review to the host reviewer instead of
+// stacking timeouts on the one llama-server slot.
+const reviewQueue = createEngineQueue();
 
 interface SessionInfo {
   dir: string | undefined;
@@ -83,6 +93,10 @@ export default Plugin.define({
     log.log(
       `settings posture: ${settingsResult.posture}${settingsResult.reason ? ` (${settingsResult.reason})` : ""}`,
     );
+    // Guards the merge FORCED over the settings file (task #10 — the 0.6B
+    // thinking guard). Logged here so an override is visible in events.log
+    // instead of the effective setting silently differing from the file.
+    for (const override of settingsResult.overrides) log.log(`settings: ${override}`);
 
     const options = ctx.options as {
       model?: ReviewerModel;
@@ -386,17 +400,30 @@ export async function evaluate(
 
   if (deps.reviewScope === "prompts" && event.effect !== "ask") return;
 
-  const run = () =>
-    reviewWithLLM(ctx, event, { ...deps, reviewerModel, readOnly }, projectDir, log, messages);
   // With a second engine slot (Strata parallel=2), the reviewer request takes
   // slot 1 and the chat keeps its cached conversation in slot 0 — no need to
   // serialize. Without it, reviews queue behind each other so a single slot
-  // is not saturated.
-  if (settings.useSecondSlotForReviewer) {
-    await run();
-  } else {
-    await serializeReview(run);
-  }
+  // is not saturated. Either way the queue REPORTS what it knew about this
+  // review when it arrived (task #10): the engine path logs it, and a review
+  // that arrived into a busy engine is routed to the host reviewer instead of
+  // stacking timeouts on the one llama-server slot.
+  let admission: EngineQueueArrival | undefined;
+  const run = () =>
+    reviewWithLLM(
+      ctx,
+      event,
+      { ...deps, reviewerModel, readOnly },
+      projectDir,
+      log,
+      messages,
+      admission,
+    );
+  await reviewQueue.run(run, {
+    serialize: !settings.useSecondSlotForReviewer,
+    onAdmit: (arrival) => {
+      admission = arrival;
+    },
+  });
 }
 
 export interface Evaluation {
@@ -509,6 +536,14 @@ async function reviewWithLLM(
   projectDir: string | undefined,
   log: ReturnType<typeof createLogger>,
   messages: unknown[] | undefined,
+  /**
+   * What the review queue knew about this review when it arrived and was
+   * admitted (task #10): reviews ahead of it, slot occupancy, how long it
+   * waited. The engine path logs it and routes a review that arrived into a
+   * busy engine to the host reviewer. Undefined when the review did not come
+   * through the queue (no engine, or a seam calling this directly).
+   */
+  admission?: EngineQueueArrival,
 ): Promise<void> {
   log.log("reviewing...");
 
@@ -544,28 +579,48 @@ async function reviewWithLLM(
   if (settings.engineEnabled) {
     const engine = await tryEngine(log);
     if (engine) {
-      const { system, user } = buildEngineReviewPrompt(req, deps.policy, settings.safetyLevel);
-      const result = await attemptReview(ctx, user, deps.reviewerModel, log, system);
-      if (!result) {
-        return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, {
+      // Queue-aware budget (task #10): the review's clock starts when it is
+      // ENQUEUED, so time spent waiting for the single slot counts against the
+      // budget. A review that arrived into a busy engine — or one whose budget
+      // is spent — takes the host reviewer path below instead of stacking
+      // per-attempt timeouts on a slot that is already busy.
+      const budget: EngineReviewBudget = {
+        totalMs: settings.engineReviewBudgetMs,
+        attemptTimeoutMs: REVIEW_TIMEOUT_MS,
+        startedAt: admission?.queuedAt ?? Date.now(),
+      };
+      const route = routeEngineReview(admission, budget);
+      // ONE line per engine review (task #10): the enable_thinking flag the
+      // engine actually sent, the route it took, and the queue state it
+      // arrived into — so a hang is diagnosable as "queued behind a busy
+      // engine" instead of "engine stuck", and a live window can be
+      // attributed to the thinking configuration directly.
+      log.logJSON("engine review", engineReviewRecord(settings, admission, route));
+      if (route.route === "engine") {
+        const { system, user } = buildEngineReviewPrompt(req, deps.policy, settings.safetyLevel);
+        const result = await attemptReview(ctx, user, deps.reviewerModel, log, { system, budget });
+        if (!result) {
+          return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, {
+            reviewer: engineReviewerLabel(),
+            mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
+            projectDir,
+            ...(deps.file !== undefined ? { file: deps.file } : {}),
+          });
+        }
+        log.logJSON("reviewer response", result);
+        const verdict = parseDecision(result.text);
+        log.logJSON("stage1 triage (derived)", {
+          triage: stage1FromVerdict(verdict.decision),
+          text: result.text.slice(0, 80),
+        });
+        applyReviewVerdict(event, reviewID, verdict, log, {
           reviewer: engineReviewerLabel(),
           mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
           projectDir,
-          ...(deps.file !== undefined ? { file: deps.file } : {}),
         });
+        return;
       }
-      log.logJSON("reviewer response", result);
-      const verdict = parseDecision(result.text);
-      log.logJSON("stage1 triage (derived)", {
-        triage: stage1FromVerdict(verdict.decision),
-        text: result.text.slice(0, 80),
-      });
-      applyReviewVerdict(event, reviewID, verdict, log, {
-        reviewer: engineReviewerLabel(),
-        mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
-        projectDir,
-      });
-      return;
+      log.log(`engine review -> host reviewer (${route.reason}) — engine busy or budget spent`);
     }
   }
 
@@ -965,10 +1020,25 @@ async function attemptReview(
   prompt: string,
   reviewerModel: ReviewerModel | undefined,
   log: ReturnType<typeof createLogger>,
-  system?: string,
+  /**
+   * `system` is the trained-format system prompt (engine path only). `budget`
+   * is the review's wall budget (task #10): the per-attempt timeout is
+   * clamped to what is left of it, and a spent budget stops the retries —
+   * the host path runs without one (its generations are not the bottleneck).
+   */
+  opts: { system?: string; budget?: EngineReviewBudget } = {},
 ): Promise<{ text: string } | undefined> {
+  const { system, budget } = opts;
   let model = reviewerModel;
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
+    // Queue-aware budget (task #10): clamped to the wall budget left, so a
+    // review that already waited behind a busy engine cannot stack three more
+    // full timeouts on it. A spent budget ends the loop.
+    const timeoutMs = budget === undefined ? REVIEW_TIMEOUT_MS : attemptTimeoutMs(budget);
+    if (budget !== undefined && timeoutMs <= 0) {
+      log.log(`review wall budget (${budget.totalMs}ms) spent — escalating to the user`);
+      break;
+    }
     // Fresh controller per attempt: when withTimeout fires it aborts the
     // controller, which aborts the engine fetch — llama-server stops the
     // generation on client disconnect, so a timed-out review frees the
@@ -991,7 +1061,7 @@ async function attemptReview(
           system,
           controller.signal,
         ),
-        REVIEW_TIMEOUT_MS,
+        timeoutMs,
         controller,
       );
       return { text };

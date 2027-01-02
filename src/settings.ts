@@ -147,6 +147,18 @@ export interface AutoModeSettings {
    * the wall clock. Off is also the configuration the GGUF trained in.
    */
   engineThinking: boolean;
+  /**
+   * Wall budget for ONE review on the engine path: the queue wait, every
+   * attempt, and the retry delays between them (task #10). The engine is a
+   * single llama-server slot, so a review that arrives into a busy queue used
+   * to stack three full per-attempt timeouts (3 x 90 s) before escalating —
+   * 270 s of the user waiting on a slot that was occupied the whole time.
+   * With a budget the per-attempt timeout is clamped to what is left, and a
+   * spent budget escalates instead of stacking. Default 120 s: ~10x the
+   * observed median review (6-12 s in hot windows) and well under the old
+   * worst case, so a healthy engine is never cut short.
+   */
+  engineReviewBudgetMs: number;
   /** llama.cpp build to download: cpu (default), cuda, or vulkan. */
   engineBackend: EngineBackend;
   /** Directory for the llama-server binary. Empty = <plugin>/engine/bin. */
@@ -182,6 +194,7 @@ export const DEFAULT_SETTINGS: AutoModeSettings = {
   safetyLevel: "standard",
   engineEnabled: false,
   engineThinking: false,
+  engineReviewBudgetMs: 120_000,
   engineBackend: "cpu",
   engineBinaryDir: "",
   engineModelsDir: "",
@@ -226,6 +239,52 @@ export interface SettingsLoadResult {
   posture: SettingsPosture;
   /** Why degraded (missing file / malformed JSON / invalid value). Absent when ready. */
   reason?: string;
+  /**
+   * Overrides the merge FORCED over what the file said (task #10), one log
+   * line each — empty when nothing fought the settings. The plugin logs these
+   * at load so an override is visible in events.log instead of silent.
+   */
+  overrides: string[];
+}
+
+/**
+ * The fine-tuned reviewer preset's GGUF was trained on the one-line
+ * ALLOW/DENY/ASK verdict format (training/). Thinking breaks that contract:
+ * the A/B in training/eval.ts (--thinking, 2027-01-01) measured 220/256
+ * held-out with thinking ON against 244/256 off (-9.4 pp, nuanced 38 vs 51)
+ * for 12.7x the completion tokens and 3.6x the wall clock. Off is also the
+ * configuration the GGUF trained in — so the preset forces it off whatever
+ * the settings file says. (auto-mode-settings.json once pinned true against a
+ * shipped default of false: the A/B verdict never reached the machine.)
+ */
+export const ONE_LINE_VERDICT_PRESET_ID = "auto-mode-reviewer-0.6b";
+
+/** True when the engine serves the one-line fine-tuned reviewer preset. */
+export function isOneLineVerdictPreset(settings: AutoModeSettings): boolean {
+  return (
+    settings.engineModel.kind === "preset" &&
+    settings.engineModel.presetId === ONE_LINE_VERDICT_PRESET_ID
+  );
+}
+
+/**
+ * The thinking guard: force engineThinking off for the one-line preset.
+ * Returns a NEW settings object plus the override lines it applied — the
+ * caller logs them, the file on disk keeps what the user wrote.
+ */
+export function applyThinkingGuard(settings: AutoModeSettings): {
+  settings: AutoModeSettings;
+  overrides: string[];
+} {
+  if (!isOneLineVerdictPreset(settings) || !settings.engineThinking) {
+    return { settings, overrides: [] };
+  }
+  return {
+    settings: { ...settings, engineThinking: false },
+    overrides: [
+      `thinking forced off for the ${ONE_LINE_VERDICT_PRESET_ID} preset — trained on one-line verdicts`,
+    ],
+  };
 }
 
 export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLoadResult {
@@ -233,7 +292,7 @@ export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLo
   const warn = opts.warn ?? ((message: string) => console.error(message));
   const degraded = (reason: string): SettingsLoadResult => {
     warn(`settings: ${file} — ${reason} — using built-in defaults`);
-    return { settings: { ...DEFAULT_SETTINGS }, posture: "degraded", reason };
+    return { settings: { ...DEFAULT_SETTINGS }, posture: "degraded", reason, overrides: [] };
   };
 
   let raw: string;
@@ -260,10 +319,12 @@ export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLo
   const invalid = findInvalidSetting(parsed as Record<string, unknown>);
   if (invalid) return degraded(invalid);
 
-  return {
-    settings: { ...DEFAULT_SETTINGS, ...(parsed as Partial<AutoModeSettings>) },
-    posture: "ready",
-  };
+  // Merge, then force the guards over the file (task #10): the thinking guard
+  // is the only one today, and it reports what it overrode so the plugin can
+  // log it instead of the setting silently differing from the file.
+  const merged: AutoModeSettings = { ...DEFAULT_SETTINGS, ...(parsed as Partial<AutoModeSettings>) };
+  const guard = applyThinkingGuard(merged);
+  return { settings: guard.settings, posture: "ready", overrides: guard.overrides };
 }
 
 export function loadSettings(): AutoModeSettings {
@@ -341,6 +402,7 @@ const SETTINGS_CHECKS: Record<keyof AutoModeSettings, { expected: string; ok: (v
   safetyLevel: { expected: '"standard" | "strict" | "paranoid"', ok: (v) => isOneOf(v, ["standard", "strict", "paranoid"]) },
   engineEnabled: { expected: "boolean", ok: isBoolean },
   engineThinking: { expected: "boolean", ok: isBoolean },
+  engineReviewBudgetMs: { expected: "number", ok: isFiniteNumber },
   engineBackend: { expected: '"cpu" | "cuda" | "vulkan"', ok: (v) => isOneOf(v, ["cpu", "cuda", "vulkan"]) },
   engineBinaryDir: { expected: "string", ok: isString },
   engineModelsDir: { expected: "string", ok: isString },
