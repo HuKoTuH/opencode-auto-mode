@@ -63,37 +63,40 @@ interface AutoModeSettings {
 }
 
 /** Mirror of ENGINE_PRESETS in src/settings.ts — id/label/blurb plus the
- * GUI-only `short` segment label: the segmented control carries the short
- * names (the full labels overflowed the row), the description carries the
- * full label + blurb of whatever is selected. */
+ * GUI-only `fineTuned` flag. The dropdown offers the fine-tuned presets only
+ * (owner, task #13: «не обученные не предлагаем пока»), by their FULL names;
+ * the untrained ones stay in this list — a choice made in settings.json or the
+ * TUI must still describe itself in the row — but stay off the menu. A future
+ * fine-tuned preset (Gemma E2B, Granite H-Tiny) joins the menu by flipping this
+ * flag on its entry; no UI code changes. */
 const ENGINE_PRESETS = [
   {
     id: "auto-mode-reviewer-0.6b",
-    short: "0.6B",
+    fineTuned: true,
     label: "ревьюер auto-mode 0.6B (дообученный)",
     blurb: "Дообучен под строгое ревью разрешений; проходит гейт 6/6+2/2; ~36× быстрее 4B.",
   },
   {
     id: "defiant-fable-q4-km-mtp",
-    short: "Fable 9B",
+    fineTuned: false,
     label: "Defiant Fable 9B Q4_K_M MTP (сильнейшая универсальная)",
     blurb: "640 ARC-C — обходит Qwen3.5-27B; MTP + NEO imatrix; heretic (6/100 отказов).",
   },
   {
     id: "defiant-fable-4b-q4-km",
-    short: "4B",
+    fineTuned: false,
     label: "Qwen3.5-4B Claude-OS Heretic Q4_K_M (быстрая)",
     blurb: "DavidAU Claude-4.6-OS heretic thinking на 4B; середина скорость/качество на CPU.",
   },
   {
     id: "defiant-fable-2b-q4-km",
-    short: "2B",
+    fineTuned: false,
     label: "Qwen3.5-2B Claude-OS Heretic Q4_K_M (самая быстрая)",
     blurb: "Та же семья Claude-OS heretic на 2B; самый лёгкий полноценный вариант для медленных CPU.",
   },
   {
     id: "zero-coder-0-8b-q4-km",
-    short: "0.8B",
+    fineTuned: false,
     label: "Qwen3-Zero-Coder-Reasoning 0.8B Q4_K_M imat (крошечная)",
     blurb: "DavidAU Qwen3-Zero-Coder reasoning 0.8B, NEO imatrix Q4_K_M; 528 МБ, самая быстрая из всех.",
   },
@@ -124,14 +127,40 @@ const SEG_ENGINE_BACKEND = [
   { id: "cuda", label: "cuda" },
   { id: "vulkan", label: "vulkan" },
 ];
-const SEG_ENGINE_MODEL = [
-  ...ENGINE_PRESETS.map((p) => ({ id: p.id as string, label: p.short })),
-  { id: "custom-hf", label: "HF" },
-  { id: "local-path", label: "Путь" },
+/** The engine-model dropdown's options: the FINE-TUNED presets under their
+ * FULL names, then the custom kinds. Built from ENGINE_PRESETS.fineTuned, so a
+ * new fine-tuned model (Gemma E2B, Granite H-Tiny) joins the menu as one more
+ * list entry — no UI code. The untrained presets stay in ENGINE_PRESETS (their
+ * label still describes a saved choice) but are not offered here; they remain
+ * reachable by typing their HF repo+file into the custom inputs. */
+const ENGINE_MODEL_OPTIONS: { value: string; label: string }[] = [
+  ...ENGINE_PRESETS.filter((p) => p.fineTuned).map((p) => ({ value: p.id, label: p.label })),
+  { value: "custom-hf", label: "Своя модель… (HF-репозиторий + файл)" },
+  { value: "local-path", label: "Своя модель… (локальный путь)" },
 ];
 
+/** The value the dropdown shows for the current choice. An untrained preset
+ * (or an unknown id) matches no option, so the host falls back to `placeholder`
+ * — the row's description still carries that preset's full label + blurb. */
+function engineModelValue(s: AutoModeSettings): string {
+  const m = s.engineModel;
+  if (m.kind === "hf") return "custom-hf";
+  if (m.kind === "path") return "local-path";
+  return m.presetId;
+}
+
+/** What the closed dropdown reads when the stored choice is not on the menu:
+ * the saved preset's own full name, else a plain prompt. */
+function engineModelPlaceholder(s: AutoModeSettings): string {
+  const m = s.engineModel;
+  if (m.kind !== "preset") return "Выберите модель";
+  const p = ENGINE_PRESETS.find((x) => x.id === m.presetId);
+  return p ? p.label : "Выберите модель";
+}
+
 /** The engine-model row's description: the FULL label (+ blurb) of whatever
- * the segments currently select — the segments only carry the short names. */
+ * the dropdown selects — the menu carries the full names, the description adds
+ * what each model is for. */
 function engineModelDescription(s: AutoModeSettings): string {
   const m = s.engineModel;
   if (m.kind === "preset") {
@@ -775,9 +804,20 @@ export default plugin.defineWindow((ctx) => {
             ui.settingsRow(
               { id: "engineModel", title: "Модель движка", description: engineModelDescription(s) },
               ui.col({ gap: 8 }, [
-                ui.segmented({
-                  items: SEG_ENGINE_MODEL,
-                  value: s.engineModel.kind === "preset" ? s.engineModel.presetId : s.engineModel.kind === "hf" ? "custom-hf" : "local-path",
+                // A dropdown, not a segment bar: the row carried SEVEN presets
+                // whose short names (0.6B, Fable 9B, 4B…) squeezed the title
+                // column, and the owner asked for «выпадающее меню с полными
+                // названиями моделей». `ui.select` is the contract's dropdown
+                // (Desktop's Select, select-v2): the host draws the closed
+                // control, the option list and the selected mark, so the
+                // mode-list fill/typography cues have nothing to attach to
+                // here — the menu's own selection state carries it. Only the
+                // fine-tuned presets are offered; the custom kinds stay, as
+                // today, and open their inputs below.
+                ui.select({
+                  options: ENGINE_MODEL_OPTIONS,
+                  value: engineModelValue(s),
+                  placeholder: engineModelPlaceholder(s),
                   onChange: view.Handler((ev) => {
                     const v = ev.value;
                     if (!v) return;
