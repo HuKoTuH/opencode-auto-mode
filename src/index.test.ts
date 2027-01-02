@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, settings, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, setSessionModeRpc, settings, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { createAllowAlwaysMemory, loadAllowAlways, loadSessionModes, saveSessionModes } from "./sessionState.js";
 import { getEngine, stopEngine, resetEngineSingleton, type EngineDeps, type EngineHandle } from "./engine.js";
 import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
@@ -12,6 +13,7 @@ import { classify } from "./tiers.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import { parseDecision, stage1FromVerdict, type PermissionRequest } from "./reviewer.js";
 import { defaultPolicy } from "./policy.js";
+import { type Logger } from "./logger.js";
 import { type SessionMode } from "./rpc.js";
 
 const log = { log: () => {}, logJSON: () => {} };
@@ -1339,5 +1341,205 @@ describe("engine review observability (task #10)", () => {
       await stopEngine();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("allow-always memory (task #5)", () => {
+  // «Разрешить всегда» must retire the RE-ASK, not the safety net: the floor
+  // and the secret guard still run above the lift, and a command the owner
+  // never lifted still goes to the reviewer. The fake generate DENIES
+  // everything, so an "allow" proves the model was never consulted. The
+  // engine is pinned OFF — the owner's settings may run reviews on it and
+  // this seam must not spawn llama-server.
+  function capturingLog(): { logger: Logger; lines: string[] } {
+    const lines: string[] = [];
+    return { logger: { log: (line) => lines.push(line), logJSON: () => {} }, lines };
+  }
+
+  function tmpDirs(): [string, string, () => void] {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-lift-"));
+    return [
+      path.join(dir, "decisions.jsonl"),
+      path.join(dir, "allow-always.json"),
+      () => fs.rmSync(dir, { recursive: true, force: true }),
+    ];
+  }
+
+  async function evaluateWithLift(
+    sessionID: string,
+    action: string,
+    resources: string[],
+    stateFile: string,
+    decisionsFile: string,
+    cap = capturingLog(),
+  ): Promise<{ event: Evaluation; generateCalls: number; lines: string[] }> {
+    let generateCalls = 0;
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => [] as unknown[],
+      },
+      generate: {
+        text: async () => {
+          generateCalls += 1;
+          return { text: "DENY: the reviewer would have said no" };
+        },
+      },
+    };
+    const memory = loadAllowAlways(stateFile).memory;
+    const event: Evaluation = { sessionID, action, resources, effect: "ask" };
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = false;
+    try {
+      await evaluate(
+        ctx,
+        event,
+        {
+          reviewerModel: undefined,
+          reviewScope: "all",
+          policy: defaultPolicy(),
+          allowInProjectEdits: true,
+          allowAlways: memory,
+          file: decisionsFile,
+        },
+        cap.logger,
+      );
+    } finally {
+      settings.engineEnabled = prevEnabled;
+    }
+    return { event, generateCalls, lines: cap.lines };
+  }
+
+  it("a lifted evaluation is allowed without the reviewer, and the row says so", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-lift", "shell", ["make deploy"]);
+      const { event, generateCalls, lines } = await evaluateWithLift("s-lift", "shell", ["make deploy"], stateFile, decisionsFile);
+      assert.equal(event.effect, "allow");
+      assert.match(event.message ?? "", /allow-always/);
+      assert.equal(generateCalls, 0, "the owner already answered — no re-ask");
+      assert.ok(lines.some((line) => line.includes("allow-always")), "the lift is logged");
+      const [entry] = readDecisionLog(decisionsFile);
+      assert.equal(entry.verdict, "ALLOW");
+      assert.equal(entry.ruleId, "allow-always");
+      assert.equal(entry.reviewer, "owner");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("a command the owner did not lift still goes to the reviewer", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-lift-review", "shell", ["make deploy"]);
+      const { event, generateCalls } = await evaluateWithLift("s-lift-review", "shell", ["cargo test"], stateFile, decisionsFile);
+      assert.ok(generateCalls > 0, "the reviewer ran");
+      assert.notEqual(event.effect, "allow");
+      const [entry] = readDecisionLog(decisionsFile);
+      assert.notEqual(entry.ruleId, "allow-always");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("a lift from another session does not leak", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-other", "shell", ["make deploy"]);
+      const { generateCalls } = await evaluateWithLift("s-lift-leak", "shell", ["make deploy"], stateFile, decisionsFile);
+      assert.ok(generateCalls > 0, "a different session re-asks");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("the catastrophic floor still beats a lift", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-lift-floor", "edit", ["/etc/passwd"]);
+      const { event, generateCalls } = await evaluateWithLift("s-lift-floor", "edit", ["/etc/passwd"], stateFile, decisionsFile);
+      assert.equal(event.effect, "deny");
+      assert.equal(generateCalls, 0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("without a lift memory the old behaviour stands", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-lift-none-"));
+    const file = path.join(dir, "decisions.jsonl");
+    let generateCalls = 0;
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => [] as unknown[],
+      },
+      generate: {
+        text: async () => {
+          generateCalls += 1;
+          return { text: "DENY: no" };
+        },
+      },
+    };
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = false;
+    try {
+      const event: Evaluation = { sessionID: "s-lift", action: "shell", resources: ["make deploy"], effect: "ask" };
+      await evaluate(
+        ctx,
+        event,
+        { reviewerModel: undefined, reviewScope: "all", policy: defaultPolicy(), allowInProjectEdits: true, file },
+        log,
+      );
+      assert.ok(generateCalls > 0, "no memory → the reviewer decides, as before #5");
+    } finally {
+      settings.engineEnabled = prevEnabled;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("setSessionModeRpc (task #11)", () => {
+  // The pill's override must survive a plugin reload: setSessionMode lands it
+  // on disk, and setup's loadSessionModes reads it back into a fresh map.
+  function tmpFile(): [string, () => void] {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-modefile-"));
+    return [path.join(dir, "session-modes.json"), () => fs.rmSync(dir, { recursive: true, force: true })];
+  }
+
+  function capturingLog(): { logger: Logger; lines: string[] } {
+    const lines: string[] = [];
+    return { logger: { log: (line) => lines.push(line), logJSON: () => {} }, lines };
+  }
+
+  it("flips the live override and writes the state file", () => {
+    const [file, cleanup] = tmpFile();
+    try {
+      const modes = new Map<string, SessionMode>();
+      setSessionModeRpc("s-1", "full-access", { modes, write: (m) => saveSessionModes(m, file), log: capturingLog().logger });
+      assert.equal(modes.get("s-1"), "full-access");
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { "s-1": "full-access" });
+      // A fresh plugin load reads the override back.
+      assert.equal(loadSessionModes(file).modes.get("s-1"), "full-access");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects a mode this build does not know", () => {
+    const modes = new Map<string, SessionMode>();
+    assert.throws(
+      () => setSessionModeRpc("s-1", "yolo", { modes, write: () => true, log: capturingLog().logger }),
+      /unknown session mode/,
+    );
+    assert.equal(modes.size, 0);
+  });
+
+  it("logs a failed write instead of throwing — the override is live anyway", () => {
+    const modes = new Map<string, SessionMode>();
+    const cap = capturingLog();
+    setSessionModeRpc("s-1", "read-only", { modes, write: () => false, log: cap.logger });
+    assert.equal(modes.get("s-1"), "read-only");
+    assert.ok(cap.lines.some((line) => line.includes("write failed")), "the lost persistence is visible");
   });
 });

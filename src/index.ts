@@ -20,6 +20,16 @@ import {
   type SafetyLevel,
 } from "./settings.js";
 import { AutoMode, SESSION_MODES, type SessionMode } from "./rpc.js";
+import {
+  foldPermissionEvent,
+  loadAllowAlways,
+  loadSessionModes,
+  saveSessionModes,
+  type AllowAlwaysMemory,
+  type PendingAsk,
+  type PermissionEvent,
+  type SessionModesLoad,
+} from "./sessionState.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
 import {
   getEngine,
@@ -119,7 +129,42 @@ export default Plugin.define({
     // or the server restarts; a session without an override uses transcript
     // detection exactly as before — the text-declaration patterns in
     // transcript.ts keep working only while no override is set.
-    const sessionModes = new Map<string, SessionMode>();
+    //
+    // Task #11: the map is PERSISTED, not rebuilt empty on every plugin load —
+    // the config watcher reloads the plugin on writes inside the watched dirs,
+    // and each reload used to wipe the owner's mode mid-battle (the root cause
+    // of "режим слетает"). Load the state file first; a missing or malformed
+    // file degrades to an empty map (detection decides), and the outcome is
+    // logged so a silent revert is diagnosable from events.log.
+    const modesLoad: SessionModesLoad = loadSessionModes();
+    const sessionModes = modesLoad.modes;
+    log.log(
+      modesLoad.problem === undefined
+        ? `session modes restored: ${sessionModes.size} override(s)`
+        : `session modes: ${modesLoad.problem} state file — starting empty`,
+    );
+
+    // Task #5 — «Разрешить всегда» sticks per session. The evaluate hook does
+    // NOT carry the user's choice (PermissionEvaluation is the plugin's
+    // one-way verdict channel); the choice arrives on the host's event bus as
+    // permission.asked → permission.replied { reply: "once"|"always"|"reject"
+    // }. Pump those events into the lift memory below, and consult it inside
+    // evaluate() before the reviewer runs.
+    const allowAlwaysLoad = loadAllowAlways();
+    const allowAlways = allowAlwaysLoad.memory;
+    log.log(
+      allowAlwaysLoad.problem === undefined
+        ? `allow-always restored: ${allowAlways.size()} lift(s)`
+        : `allow-always: ${allowAlwaysLoad.problem} state file — starting empty`,
+    );
+    const pendingAsks = new Map<string, PendingAsk>();
+    const eventsAbort = new AbortController();
+    void pumpPermissionEvents(
+      ctx.event.subscribe({ types: ["permission.asked", "permission.replied"], signal: eventsAbort.signal }),
+      pendingAsks,
+      allowAlways,
+      log,
+    );
 
     // Detection cache for getSessionMode (PR #10 review, item 5): the TUI
     // footer polls it every second and detection re-reads the whole session
@@ -132,7 +177,7 @@ export default Plugin.define({
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
-        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, modeOverride: sessionModes.get(event.sessionID) }, log);
+        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, modeOverride: sessionModes.get(event.sessionID), allowAlways }, log);
       } catch (err) {
         log.logJSON("hook error", { error: String(err) });
         throw err;
@@ -183,10 +228,7 @@ export default Plugin.define({
       },
       setSessionMode: async (input) => {
         const { sessionId, mode } = input as { sessionId: string; mode: string };
-        if (!(SESSION_MODES as readonly string[]).includes(mode)) {
-          throw new Error(`unknown session mode: ${mode}`);
-        }
-        sessionModes.set(sessionId, mode as SessionMode);
+        setSessionModeRpc(sessionId, mode, { modes: sessionModes, write: saveSessionModes, log });
         return {};
       },
     });
@@ -198,6 +240,7 @@ export default Plugin.define({
     warmStartEngine(settings, log);
 
     return () => {
+      eventsAbort.abort();
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
       void rpcRegistration.dispose();
@@ -227,6 +270,69 @@ export function saveSettingsRpc(settings: AutoModeSettings, seam?: SaveSettingsS
   if (!write(settings)) throw new Error("settings file write failed");
 }
 
+export interface SetSessionModeSeam {
+  /** The live override map the RPC mutates (setup's sessionModes). */
+  modes: Map<string, SessionMode>;
+  /** The persist: production `saveSessionModes`; tests inject the failure. */
+  write: (modes: Map<string, SessionMode>) => boolean;
+  log: ReturnType<typeof createLogger>;
+}
+
+/**
+ * The setSessionMode RPC body, extracted for tests (same seam style as
+ * saveSettingsRpc): validate the mode, flip the live override, and land it on
+ * disk (task #11) so a plugin reload or a server restart does not revert the
+ * mode mid-battle. A FAILED WRITE IS LOGGED, NOT THROWN — unlike the settings
+ * save, where the value only exists on disk: here the override is already live
+ * in memory and keeps working for this session, so only its persistence is
+ * lost and the pill must not toast a failure over a mode that did change.
+ */
+export function setSessionModeRpc(sessionId: string, mode: string, seam: SetSessionModeSeam): void {
+  if (!(SESSION_MODES as readonly string[]).includes(mode)) {
+    throw new Error(`unknown session mode: ${mode}`);
+  }
+  seam.modes.set(sessionId, mode as SessionMode);
+  if (!seam.write(seam.modes)) {
+    seam.log.log("session mode override: state file write failed — it will not survive a reload");
+  }
+}
+
+/**
+ * Task #5 — pump the host's permission events into the lift memory.
+ *
+ * WHY THE EVENT BUS AND NOT THE HOOK: the `permission.evaluate` hook event
+ * (PermissionEvaluation) carries the evaluation and the plugin's verdict
+ * channel — never the user's answer. The answer is published as
+ * `permission.asked` (id, sessionID, action, resources) followed by
+ * `permission.replied` (sessionID, requestID, reply: "once"|"always"|"reject"),
+ * so the ask is cached and folded when the reply lands
+ * (foldPermissionEvent, src/sessionState.ts). A reply of "always" records the
+ * fingerprint; "once"/"reject" record nothing.
+ *
+ * Runs for the lifetime of the plugin and stops on dispose (the abort signal
+ * passed to subscribe). A stopped pump is logged, not thrown — the gate keeps
+ * working without the memory, it just asks again. The iterable is a parameter
+ * (not the context) so the fold loop is testable without a host.
+ */
+async function pumpPermissionEvents(
+  events: AsyncIterable<PermissionEvent>,
+  pendingAsks: Map<string, PendingAsk>,
+  memory: AllowAlwaysMemory,
+  log: ReturnType<typeof createLogger>,
+): Promise<void> {
+  try {
+    for await (const event of events) {
+      if (event.type !== "permission.asked" && event.type !== "permission.replied") continue;
+      if (foldPermissionEvent(pendingAsks, memory, event)) {
+        log.log(`allow-always: recorded a lift from permission.replied "always"`);
+      }
+    }
+    log.log("allow-always: event pump ended");
+  } catch (err) {
+    log.log(`allow-always: event pump stopped (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
 interface EvaluateDeps {
   reviewerModel: ReviewerModel | undefined;
   reviewScope: "all" | "prompts";
@@ -242,6 +348,14 @@ interface EvaluateDeps {
    * explicit choices and never detected.
    */
   modeOverride?: SessionMode;
+  /**
+   * Task #5 — the owner's «Разрешить всегда» lifts (src/sessionState.ts).
+   * When this session already lifted this EXACT evaluation (same action +
+   * same resources), evaluate() allows it without the reviewer: the host
+   * asked once, the owner answered "always", and asking again is the bug.
+   * Absent in tests that pin the pre-#5 behaviour.
+   */
+  allowAlways?: AllowAlwaysMemory;
   /** Test seam: alternate decisions.jsonl for the rows this evaluation writes (same style as DecisionContext.file). */
   file?: string;
 }
@@ -361,6 +475,28 @@ export async function evaluate(
       });
       return;
     }
+  }
+
+  // Task #5 — «Разрешить всегда»: this session already lifted this EXACT
+  // evaluation (the host asked, the owner answered "always", and the reply was
+  // folded into the memory by pumpPermissionEvents). The floor and the secret
+  // guard ran above, so a lift cannot smuggle a catastrophic target or a
+  // secret path past the deterministic net — it only retires the REVIEWER,
+  // which is the re-ask the owner was complaining about. A non-matching
+  // command falls through to the tiers and the model untouched.
+  if (deps.allowAlways?.has(event.sessionID, event.action, event.resources)) {
+    const liftID = `allow-always-${Date.now()}-${reviewCounter++}`;
+    log.log(`allow-always: ${event.action} ${event.resources.join(" ")} — lifted by the owner, no review`);
+    event.effect = "allow";
+    event.message = "allow-always: previously lifted by the owner";
+    recordDecision({ requestID: liftID, sessionID: event.sessionID, decision: "allow", reason: event.message, at: Date.now() });
+    persistVerdict(
+      event,
+      { decision: "allow", reason: "previously lifted by the owner", ruleId: "allow-always" },
+      { ...guardBase, reviewer: OWNER_REVIEWER },
+    );
+    noteApproval(event.sessionID);
+    return;
   }
 
   // all-edits: the owner lifted the trusted boundary for edits — edit/write
@@ -723,6 +859,14 @@ const SECRET_REVIEWER = "secret-guard";
 
 /** Reviewer label for tier auto-deny decisions: the deterministic layer decided, pre-LLM. */
 const TIER_REVIEWER = "tier-guard";
+
+/**
+ * Reviewer label for a «Разрешить всегда» lift (task #5): neither the
+ * deterministic layer nor the model decided — the OWNER did, on an earlier
+ * ask in this session, and the plugin is only remembering that. Harvest can
+ * tell the three apart by this field.
+ */
+const OWNER_REVIEWER = "owner";
 
 /**
  * Per-review overrides of the settings-driven knobs (hybrid plan, Step 2).
