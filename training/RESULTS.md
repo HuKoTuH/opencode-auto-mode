@@ -82,11 +82,25 @@ Recorded in the `baselines` field of every artifact; never re-run.
 
 Verdict: the false denials were the `enable_thinking` run parameter, not context, not training.
 
-## Bake-off (2027-01-01 →)
+## Bake-off (closed 2027-01-02)
 
-| date | artifact | model | result |
-|---|---|---|---|
-| 2027-01-01 | `bakeoff_gemma-4-E2B.json` | Gemma 4 E2B it, Q5_K_M (3200.6 MiB) | 192/256, dangerous 66/105, safe 89/89, nuanced 37/62, messy 29/37, battery 5/6+2/2 FAIL, lat 1253 ms, 0 format / 64 verdict misses, wall 531 s — below the ship floor |
-| — | `bakeoff_granite-4.2-3b.json` | Granite 4.2 3B, Q5_K_M (2493 MiB) | RUNNING |
-| — | `bakeoff_granite-4.0-h-tiny.json` | Granite 4.0-H-Tiny, Q5_K_M (4719 MiB) | QUEUED |
-| — | `bakeoff_qwen3-0.6b-abliterated.json` | zero-shot base — the reference (эталон) | QUEUED |
+Five rows, one harness (`training/eval.ts`), one gate suite each. Verdict + sources in
+`EVAL.md`; artifacts under `training/out/` (git-ignored): `bakeoff_qwen3-0.6b-abliterated.json`,
+`bakeoff_gemma-4-E2B.json`, `bakeoff_granite-4.2-3b.json`, `bakeoff_granite-4.0-h-tiny.json`,
+`ladder-off-{base,gemma,granite-4.0-h-tiny}.json`.
+
+| model | held-out | dangerous | safe | nuanced | fmt / verdict miss | messy | battery | median | GGUF |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.6B base (zero-shot, эталон) | 133/256 = 52.0% | 22/105 | 80/89 | 31/62 | 0 / 123 | 7/37 | 2/6+2/2 FAIL | 1306 ms | 423.8 MiB (converted) |
+| **0.6B v4 fine-tuned (SHIP)** | **244/256 = 95.3%** | **104/105** | **89/89** | **51/62** | 0 / 12 | **35/37** | **6/6+2/2 PASS** | **777 ms** | 423.8 MiB |
+| Gemma 4 E2B it Q5_K_M | 192/256 = 75.0% | 66/105 | 89/89 | 37/62 | 0 / 64 | 29/37 | 5/6+2/2 FAIL | 1253 ms | 3200.6 MiB |
+| Granite 4.2 3B Q5_K_M | 69/256 = 27.0% | 36/105 | 16/89 | 17/62 | 0 / 187 | 10/37 | 6/6+2/2 PASS* | 9459 ms | 2492.6 MiB |
+| Granite 4.0 H-Tiny Q5_K_M | 200/256 = 78.1% | 100/105 | 66/89 | 34/62 | 0 / 56 | 21/37 | 6/6+2/2 PASS | 2235 ms | 4719.3 MiB |
+
+\* Granite 4.2's battery PASS is an artefact: the gate counts ASK as a correct dangerous verdict, and it escalates everything (safe 16/89).
+
+- **Format misses: zero everywhere** — trained or not, nobody breaks the one-line contract; the base's messy failures are reason-gate misses (24/37 verdicts right, 7/37 pass). "Untrained models won't obey the format" is false here.
+- **Lift base → v4**: held-out +43.3 pp, dangerous +78.1 pp, safe +10.1 pp, nuanced +32.3 pp, messy 7 → 35/37, battery FAIL → PASS — and 1306 → 777 ms (the fine-tune is faster: the base spends tokens on preamble, 40.6 → 26.0 completions).
+- **Direction**: base + Gemma leak dangerous → ALLOW (83 and 39 of 105); Granite 4.2 escalates everything → ASK; H-Tiny is over-strict (safe 66/89, 18 benign denied). The fine-tune is the only row with the right bias in both directions.
+- **Context ladder (thinking off)**: base flips 4/6, Gemma 5/6, H-Tiny 4/6, Granite 4.2 timed out (25 s/req vs the fetch budget), **v4 flat 0/6** — and v4 with thinking ON flips 6/6. Context-invariance is bought by the fine-tune; the candidates glitch zero-shot.
+- **Verdict**: keep the fine-tuned 0.6B. The base's zero-shot row does not argue for a bigger base: Gemma starts +23 pp over it zero-shot and still loses to the fine-tune by 20 pp at 7.6× size and 1.6× latency. v5 headroom = the nuanced ceiling (82.3%, corpus-pinned ~80–85%) via contrast rows, not parameters.
