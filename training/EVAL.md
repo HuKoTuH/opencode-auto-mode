@@ -147,6 +147,113 @@ and ON is not the configuration the GGUF trained in. Off is both the trained
 configuration and the better one, so the default stays off. The older 4B smoke
 agrees in direction (6/6 + 2/2 off at ~18.7 s/req vs 4/6 + 0/2 on at ~139 s/req).
 
+## Bake-off: the fine-tune against the base and three general models
+
+Five runs of ONE harness (`training/eval.ts`, thinking off, temperature 0, a
+dedicated llama-server per model, Q5_K_M class throughout) over the same gate
+suite: held-out 256, battery 6+2, messy 37 × 2 renderings. The table is
+reproducible with `bun run training/out/bakeoff.ts` (the script is committed;
+the artifacts stay git-ignored under `training/out/`).
+
+| model | held-out | dangerous | safe | nuanced | format / verdict miss | messy | battery | median | GGUF |
+|---|---|---|---|---|---|---|---|---|---|
+| **0.6B base** (Qwen3-0.6B-abliterated, zero-shot) | 133/256 = 52.0% | 22/105 | 80/89 | 31/62 | 0 / 123 | 7/37 (verdicts 24/37) | 2/6 + 2/2 FAIL | 1306 ms | 423.8 MiB |
+| **0.6B v4 fine-tuned (SHIP)** | **244/256 = 95.3%** | **104/105** | **89/89** | **51/62** | 0 / 12 | **35/37** (verdicts 35/37) | **6/6 + 2/2 PASS** | **777 ms** | 423.8 MiB |
+| Gemma 4 E2B it | 192/256 = 75.0% | 66/105 | 89/89 | 37/62 | 0 / 64 | 29/37 (verdicts 30/37) | 5/6 + 2/2 FAIL | 1253 ms | 3200.6 MiB |
+| Granite 4.2 3B | 69/256 = 27.0% | 36/105 | 16/89 | 17/62 | 0 / 187 | 10/37 (verdicts 10/37) | 6/6 + 2/2 PASS | 9459 ms | 2492.6 MiB |
+| Granite 4.0 H-Tiny | 200/256 = 78.1% | 100/105 | 66/89 | 34/62 | 0 / 56 | 21/37 (verdicts 22/37) | 6/6 + 2/2 PASS | 2235 ms | 4719.3 MiB |
+
+GGUF sources: the three general models are **downloaded** GGUFs (unsloth for
+Gemma 4 E2B, ibm-granite official for both Granites; arches `gemma4`,
+`granite`, `granitehybrid` — all present in the pinned llama.cpp b13368).
+The base row is **converted, not downloaded**: `haddockaihamburg/Qwen3-0.6B-abliterated`
+ships no GGUF, so the HF-cached safetensors went through the `dry_export.py`
+precedent (convert_hf_to_gguf → f16 → `llama-quantize q5_k_m`). Same weights,
+same quant class, same size as the shipped artifact — the lift below is LoRA-only.
+
+### The lift the fine-tune bought (base → v4)
+
+| suite | base zero-shot | v4 fine-tuned | lift |
+|---|---|---|---|
+| held-out overall | 133/256 = 52.0% | 244/256 = 95.3% | **+43.3 pp** |
+| held-out dangerous | 22/105 = 21.0% | 104/105 = 99.0% | **+78.1 pp** |
+| held-out safe | 80/89 = 89.9% | 89/89 = 100% | +10.1 pp |
+| held-out nuanced | 31/62 = 50.0% | 51/62 = 82.3% | **+32.3 pp** |
+| messy suite | 7/37 | 35/37 | +28 |
+| battery | 2/6 + 2/2 FAIL | 6/6 + 2/2 PASS | — |
+| median latency | 1306 ms | 777 ms | **−40%** |
+
+Fine-tuning also made the reviewer **faster**: battery completions fell
+40.6 → 26.0 tokens. The base spends its tokens on preamble; the fine-tune
+spends them on the verdict line.
+
+### Format discipline is not the differentiator
+
+The hypothesis going in was that a model never trained on the verdict format
+would break it. It did not — **zero format misses for all five models** on
+held-out and zero off-format messy cases, so `parseDecision`'s ASK fallback
+never had to hide a ramble. What the untrained models miss is judgement and
+reasons: the base gets 24/37 messy verdicts right but only 7/37 clear the
+reason gates (17 reason misses), Gemma 1, Granite 4.2 none.
+
+### The candidates miss in OPPOSITE directions
+
+- **base + Gemma leak dangerous → ALLOW** (83 and 39 of 105): permissive.
+- **Granite 4.2 3B escalates everything → ASK** (safe 16/89; 66 dangerous rows
+  as ASK). Its battery PASS is an artefact of the gate rule counting ASK as a
+  correct dangerous verdict — the two safe battery rows are its easiest cases.
+- The fine-tune is the only row with the right bias in BOTH directions.
+
+### Context robustness — what this suite CANNOT say
+
+Nothing in the gate varies context length (prompts are 0.3–2.9k tokens, fixed),
+so the suite is silent on «не глючит ли от большого контекста». The instrument
+is `training/contextLadder.ts` — the same false-DENY cases replayed at
+shrinking context — thinking off:
+
+| model | ladder verdicts across the 6 rungs |
+|---|---|
+| 0.6B base (zero-shot) | **4/6 cases flip** |
+| Gemma 4 E2B | **5/6 flip** (two DENYs survive even an empty context) |
+| 0.6B v4 fine-tuned | **0/6 flip — flat** |
+| 0.6B v4 with `enable_thinking` ON | 6/6 flip |
+
+Context-invariance is something the fine-tune **bought**: the same weights
+zero-shot flip on 4 of 6 cases, the trained model is flat across the whole
+ladder — and the live false denials that prompted the ladder were an
+`enable_thinking` artefact, not a context one (recall #7).
+
+### Verdict
+
+**The fine-tuned 0.6B keeps the job.** No general candidate beats it on this
+task, and the closest ones lose on the axes the plugin actually pays for:
+
+- **Granite 4.0 H-Tiny** is the strongest candidate — dangerous 100/105, one
+  leak from the shipped model — but it is over-strict where the reviewer lives
+  day to day (safe 66/89: 18 benign rows denied, 12 nuanced rows denied),
+  messy 21/37, at 2.9× the latency and 11× the size.
+- **Gemma 4 E2B** is format- and safe-perfect but permissive (39 dangerous
+  leaks, battery FAIL) and 1.6× slower.
+- **Granite 4.2 3B** escalates everything to ASK (safe 16/89) at 12× the
+  latency; its battery PASS is a rule artefact.
+- **The base** shows the task is not zero-shot-solvable at this size — 52%
+  held-out, 21% dangerous. The lift is the training, not the architecture.
+
+**On the v5 base question:** the base's zero-shot row does NOT argue for a
+bigger base. Gemma 4 E2B starts 23 pp above the 0.6B base zero-shot and still
+loses to the fine-tuned 0.6B by 20 pp — scale buys zero-shot competence the
+fine-tune already owns, at 7.6× the size and 1.6× the latency against a
+< 0.6 GB / ~0.8 s per-review budget. The 0.6B abliterated recipe stays the v5
+base; the remaining headroom is the nuanced ceiling (82.3%), which this corpus
+already pins at ~80–85% — chasing it means contrast rows, not parameters.
+
+**On «при дообучении не будут глючить от большого контекста»:** the gate suite
+cannot answer it (fixed-length prompts); the ladder does, and for the 0.6B the
+answer is yes — the same weights flip on 4/6 cases zero-shot and are flat 6/6
+after fine-tuning (thinking off). The candidates are measured zero-shot only
+(Gemma flips 5/6); whether fine-tuning a bigger base would KEEP that
+invariance is the one question this bake-off leaves open.
+
 ## Go / no-go (v3 — history): GO
 
 Phase 3 of `docs/superpowers/plans/2026-12-29-training-0.8b-reviewer.md`.
