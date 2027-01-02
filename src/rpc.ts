@@ -13,6 +13,21 @@ import { Rpc } from "@opencode/plugin/rpc";
  * since 1.15; AddCommand/AddSettingsPage/AddComposerPill have no
  * since-floor). A 1.22 host runs earlier 1.x plugins, so 1.15 is safe.
  */
+
+/**
+ * The session modes the pill/TUI can select. The first two are the original
+ * pair (transcript detection only produces them); the last two are explicit
+ * owner choices:
+ *   - "all-edits":   the reviewer stays, but edit/write auto-allow anywhere
+ *                    (the trusted boundary lifts); everything else is
+ *                    reviewed and the catastrophic floor + secret guard
+ *                    still deny.
+ *   - "full-access": the gate is off — every permission allows without the
+ *                    reviewer, floor included.
+ */
+export const SESSION_MODES = ["auto", "read-only", "all-edits", "full-access"] as const;
+export type SessionMode = (typeof SESSION_MODES)[number];
+
 export const AutoMode = Rpc.define({
   id: "opencode-auto-mode",
   methods: {
@@ -38,7 +53,8 @@ export const AutoMode = Rpc.define({
       output: { type: "object", additionalProperties: false },
     },
     /** The session's mode: the explicit override when set, otherwise
-     * transcript detection (detectReadOnlyMode). */
+     * transcript detection (detectReadOnlyMode — produces "auto" or
+     * "read-only"; the other two modes are explicit owner choices). */
     getSessionMode: {
       input: {
         type: "object",
@@ -48,20 +64,20 @@ export const AutoMode = Rpc.define({
       },
       output: {
         type: "object",
-        properties: { mode: { type: "string", enum: ["auto", "read-only"] } },
+        properties: { mode: { type: "string", enum: [...SESSION_MODES] } },
         required: ["mode"],
         additionalProperties: false,
       },
     },
     /** Set the per-session mode override — applies instantly, no message
      * submit; wins over detection until the user toggles again or the server
-     * restarts. */
+     * restarts. Unknown values are rejected. */
     setSessionMode: {
       input: {
         type: "object",
         properties: {
           sessionId: { type: "string" },
-          mode: { type: "string", enum: ["auto", "read-only"] },
+          mode: { type: "string", enum: [...SESSION_MODES] },
         },
         required: ["sessionId", "mode"],
         additionalProperties: false,

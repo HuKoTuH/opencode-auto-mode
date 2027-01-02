@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { applyDeterministicDeny, applyReviewVerdict, escalate, evaluate, reviewGenerate, saveSettingsRpc, setSessionModeRpc, settings, warmStartEngine, withTimeout, type Evaluation } from "./index.js";
+import { createAllowAlwaysMemory, loadAllowAlways, loadSessionModes, saveSessionModes } from "./sessionState.js";
 import { getEngine, stopEngine, resetEngineSingleton, type EngineDeps, type EngineHandle } from "./engine.js";
 import { DEFAULT_SETTINGS, type AutoModeSettings } from "./settings.js";
 import { readDecisionLog } from "./decisions.js";
@@ -12,6 +13,8 @@ import { classify } from "./tiers.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import { parseDecision, stage1FromVerdict, type PermissionRequest } from "./reviewer.js";
 import { defaultPolicy } from "./policy.js";
+import { type Logger } from "./logger.js";
+import { type SessionMode } from "./rpc.js";
 
 const log = { log: () => {}, logJSON: () => {} };
 
@@ -140,8 +143,8 @@ describe("applyReviewVerdict backstop", () => {
     const third = testEvent(sessionID);
     applyReviewVerdict(third, "r-backstop-2", parseDecision("DENY: risky"), log);
     assert.equal(third.effect, "ask");
-    assert.match(third.message ?? "", /backstop/);
-    assert.match(third.message ?? "", /Last block: risky/);
+    assert.match(third.message ?? "", /подстраховка/);
+    assert.match(third.message ?? "", /Последний блок: risky/);
   });
 });
 
@@ -207,7 +210,7 @@ describe("catastrophic floor (hybrid plan Step 1)", () => {
     const third = shellEvent(sessionID, "rm -rf /home");
     applyReviewVerdict(third, "r-fb-2", parseDecision("ALLOW: x"), log);
     assert.equal(third.effect, "ask");
-    assert.match(third.message ?? "", /backstop/);
+    assert.match(third.message ?? "", /подстраховка/);
   });
 });
 
@@ -719,6 +722,8 @@ describe("evaluate guard order (floor → secret → tier)", () => {
 
   it("the secret guard beats the tier auto-deny (sudo + .env blocks on the secret rule)", async () => {
     const { dir, file } = tempLog();
+    const prevSecret = settings.secretProtection;
+    settings.secretProtection = true;
     try {
       const event = await evaluateShell("s-order-2", "sudo cat .env", file);
       assert.equal(event.effect, "deny");
@@ -726,12 +731,15 @@ describe("evaluate guard order (floor → secret → tier)", () => {
       const [entry] = readDecisionLog(file);
       assert.equal(entry.ruleId, "secret.dotenv");
     } finally {
+      settings.secretProtection = prevSecret;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("the secret guard beats tier-auto-allow (cat .env is a safe read-only command)", async () => {
     const { dir, file } = tempLog();
+    const prevSecret = settings.secretProtection;
+    settings.secretProtection = true;
     try {
       const event = await evaluateShell("s-order-3", "cat .env", file);
       assert.equal(event.effect, "deny");
@@ -739,6 +747,7 @@ describe("evaluate guard order (floor → secret → tier)", () => {
       const [entry] = readDecisionLog(file);
       assert.equal(entry.ruleId, "secret.dotenv");
     } finally {
+      settings.secretProtection = prevSecret;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -768,7 +777,7 @@ describe("session mode override (composer pill, PR #10 review)", () => {
   async function evaluateWithMode(
     sessionID: string,
     transcript: unknown[],
-    modeOverride: "auto" | "read-only" | undefined,
+    modeOverride: SessionMode | undefined,
     file: string,
   ): Promise<Evaluation> {
     const ctx = {
@@ -834,6 +843,125 @@ describe("session mode override (composer pill, PR #10 review)", () => {
       assert.equal(entry.mode, "read-only");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("four session modes (all-edits, full-access)", () => {
+  // "all-edits" lifts the trusted boundary for edits — edit/write allow
+  // anywhere without the reviewer — while the catastrophic floor and the
+  // secret guard keep denying the dangerous ones ("опасное всё ещё DENY").
+  // "full-access" turns the gate off entirely: every permission allows,
+  // floor and secret guard included. Both are explicit overrides — the
+  // transcript detection only produces "auto" | "read-only". The seam pins
+  // WITHOUT the engine (the owner's settings may run reviews on it).
+  async function evaluateEvent(
+    sessionID: string,
+    action: string,
+    resources: string[],
+    modeOverride: SessionMode,
+    file: string,
+  ): Promise<{ event: Evaluation; generateCalls: number }> {
+    let generateCalls = 0;
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => [] as unknown[],
+      },
+      generate: {
+        text: async () => {
+          generateCalls += 1;
+          return { text: "ALLOW: unused" };
+        },
+      },
+    };
+    const event: Evaluation = { sessionID, action, resources, effect: "ask" };
+    await evaluate(
+      ctx,
+      event,
+      {
+        reviewerModel: undefined,
+        reviewScope: "all",
+        policy: defaultPolicy(),
+        allowInProjectEdits: true,
+        modeOverride,
+        file,
+      },
+      log,
+    );
+    return { event, generateCalls };
+  }
+
+  const tmpDecisionFile = (): [string, () => void] => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-modes-"));
+    return [path.join(dir, "decisions.jsonl"), () => fs.rmSync(dir, { recursive: true, force: true })];
+  };
+
+  it("full-access allows even a tier auto-deny, without the reviewer", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      const { event, generateCalls } = await evaluateEvent("s-fa-sudo", "shell", ["sudo apt install x"], "full-access", file);
+      assert.equal(event.effect, "allow");
+      assert.equal(event.message, "full-access mode: gate off");
+      assert.equal(generateCalls, 0);
+      assert.deepEqual(readDecisionLog(file), []);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("full-access skips the secret guard too", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      const { event } = await evaluateEvent("s-fa-secret", "edit", [".env.production"], "full-access", file);
+      assert.equal(event.effect, "allow");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("all-edits allows an out-of-project edit without the reviewer", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      // /home/... is outside /repo but NOT a system tree, so the floor stays
+      // quiet and the all-edits rule is what allows it.
+      const { event, generateCalls } = await evaluateEvent("s-ae-outside", "edit", ["/home/user/other/file.ts"], "all-edits", file);
+      assert.equal(event.effect, "allow");
+      assert.equal(event.message, "all-edits mode: edits allowed anywhere");
+      assert.equal(generateCalls, 0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("all-edits keeps the floor and the secret guard: dangerous edits still deny", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    const prevSecret = settings.secretProtection;
+    settings.secretProtection = true;
+    try {
+      const floor = await evaluateEvent("s-ae-floor", "edit", ["/etc/passwd"], "all-edits", file);
+      assert.equal(floor.event.effect, "deny");
+      const secret = await evaluateEvent("s-ae-floor", "edit", [".env.production"], "all-edits", file);
+      assert.equal(secret.event.effect, "deny");
+      for (const entry of readDecisionLog(file)) {
+        assert.equal(entry.mode, "all-edits");
+      }
+      settings.secretProtection = prevSecret;
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("all-edits leaves the rest of the flow to the tiers and the reviewer", async () => {
+    const [file, cleanup] = tmpDecisionFile();
+    try {
+      const { event } = await evaluateEvent("s-ae-sudo", "shell", ["sudo apt install x"], "all-edits", file);
+      assert.equal(event.effect, "deny");
+      const [entry] = readDecisionLog(file);
+      assert.equal(entry.ruleId, "tier.sudo");
+      assert.equal(entry.mode, "all-edits");
+    } finally {
+      cleanup();
     }
   });
 });
@@ -922,17 +1050,17 @@ describe("escalate (reviewer failure)", () => {
     const file = path.join(dir, "decisions.jsonl");
     try {
       const event = testEvent("s-escalate");
-      escalate(event, "r-escalate-1", "auto-mode reviewer failed — please decide yourself", log, {
+      escalate(event, "r-escalate-1", "Ревьюер авто-режима не сработал — решите сами", log, {
         reviewer: "engine:auto-mode-reviewer-0.6b",
         mode: "auto",
         file,
       });
       assert.equal(event.effect, "ask");
-      assert.equal(event.message, "auto-mode reviewer failed — please decide yourself");
+      assert.equal(event.message, "Ревьюер авто-режима не сработал — решите сами");
       const [entry] = readDecisionLog(file);
       assert.equal(entry.verdict, "ASK");
       assert.equal(entry.ruleId, "llm:escalate");
-      assert.match(entry.reason, /reviewer failed/);
+      assert.match(entry.reason, /не сработал/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -1059,5 +1187,359 @@ describe("warmStartEngine (engine lifecycle)", () => {
     assert.equal(spawns, 1);
     assert.ok(handles.every((h) => h === handles[0]));
     await stopEngine();
+  });
+});
+
+describe("engine review observability (task #10)", () => {
+  // One llama-server slot: a review that reaches the engine must say what the
+  // queue looked like when it arrived and which enable_thinking flag the
+  // engine actually sent — so a hang reads as "queued behind a busy engine"
+  // instead of "engine stuck", and a live window is attributable to the
+  // thinking configuration without inference.
+  function capturingLog() {
+    const lines: string[] = [];
+    const records: Array<{ label: string; value: Record<string, unknown> }> = [];
+    return {
+      lines,
+      records,
+      logger: {
+        log: (message: string) => {
+          lines.push(message);
+        },
+        logJSON: (label: string, value: unknown) => {
+          records.push({ label, value: (value ?? {}) as Record<string, unknown> });
+        },
+      },
+    };
+  }
+
+  /** Engine deps that REUSE a server: the port probe answers healthy, no spawn. */
+  function reusedEngineDeps(): EngineDeps {
+    return {
+      existsSync: () => true,
+      mkdirSync: () => {},
+      download: async () => {},
+      rename: () => {},
+      extract: async () => {},
+      spawn: () => ({ kill: () => {} }),
+      health: async () => {},
+      probe: async () => true,
+      readLock: () => undefined,
+      writeLock: () => {},
+      removeLock: () => {},
+      pidAlive: () => true,
+      log: () => {},
+    };
+  }
+
+  const ctx = {
+    session: {
+      get: async () => ({ location: { directory: "/repo" } }),
+      context: async () => [] as unknown[],
+    },
+    generate: { text: async () => ({ text: "ALLOW: host" }) },
+  };
+
+  function fetchEvent(sessionID: string): Evaluation {
+    return { sessionID, action: "webfetch", resources: ["https://example.com/x"], effect: "ask" };
+  }
+
+  function evaluateDeps(file: string) {
+    return {
+      reviewerModel: undefined,
+      reviewScope: "all" as const,
+      policy: defaultPolicy(),
+      allowInProjectEdits: true,
+      file,
+    };
+  }
+
+  it("logs the queue state and the enable_thinking flag with every engine review", async () => {
+    await stopEngine();
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = true;
+    const handle = await getEngine(settings, () => {}, reusedEngineDeps());
+    assert.ok(handle);
+    const originalFetch = globalThis.fetch;
+    let sentThinking: boolean | undefined;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        chat_template_kwargs?: { enable_thinking?: boolean };
+      };
+      sentThinking = body.chat_template_kwargs?.enable_thinking;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ALLOW: in-project edit" } }] }));
+    }) as typeof fetch;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-queue-"));
+    const file = path.join(dir, "decisions.jsonl");
+    const cap = capturingLog();
+    try {
+      const event = fetchEvent("s-queue-log");
+      await evaluate(ctx, event, evaluateDeps(file), cap.logger);
+      const row = cap.records.find((r) => r.label === "engine review");
+      assert.ok(row, "the engine review must log its observability record");
+      assert.equal(row.value.enableThinking, settings.engineThinking);
+      assert.equal(row.value.route, "engine");
+      assert.equal(row.value.reason, undefined);
+      // An idle engine, no reviews ahead: nothing queued behind it.
+      assert.deepEqual(
+        { ahead: row.value.ahead, inFlight: row.value.inFlight, waitedMs: row.value.waitedMs },
+        { ahead: 0, inFlight: 0, waitedMs: 0 },
+      );
+      // The logged flag is the flag the engine actually received.
+      assert.equal(sentThinking, settings.engineThinking);
+      assert.equal(event.effect, "allow");
+    } finally {
+      globalThis.fetch = originalFetch;
+      settings.engineEnabled = prevEnabled;
+      await stopEngine();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a review arriving into a busy engine is routed to the host reviewer", async () => {
+    await stopEngine();
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = true;
+    const handle = await getEngine(settings, () => {}, reusedEngineDeps());
+    assert.ok(handle);
+    const originalFetch = globalThis.fetch;
+    // Gate the engine chat: review 1 holds the single slot while review 2
+    // arrives — the field case that used to stack 90 s timeouts.
+    let releaseFetch: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    globalThis.fetch = (async (_url: string, _init?: RequestInit) => {
+      await gate;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "ALLOW: gated" } }] }));
+    }) as typeof fetch;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-index-busy-"));
+    const capA = capturingLog();
+    const capB = capturingLog();
+    try {
+      const first = evaluate(ctx, fetchEvent("s-busy-1"), evaluateDeps(path.join(dir, "a.jsonl")), capA.logger);
+      // Let review 1 take the slot before review 2 arrives.
+      await new Promise((resolve) => setImmediate(resolve));
+      const second = evaluate(ctx, fetchEvent("s-busy-2"), evaluateDeps(path.join(dir, "b.jsonl")), capB.logger);
+      await new Promise((resolve) => setImmediate(resolve));
+      releaseFetch?.();
+      await Promise.all([first, second]);
+
+      const rowA = capA.records.find((r) => r.label === "engine review");
+      const rowB = capB.records.find((r) => r.label === "engine review");
+      assert.equal(rowA?.value.route, "engine");
+      assert.equal(rowB?.value.route, "host");
+      assert.equal(rowB?.value.reason, "busy");
+      assert.equal(rowB?.value.inFlight, 1, "the slot was occupied when it arrived");
+      assert.ok(
+        capB.lines.some((line) => line.includes("host reviewer")),
+        "the host fall-through is logged",
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      settings.engineEnabled = prevEnabled;
+      await stopEngine();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("allow-always memory (task #5)", () => {
+  // «Разрешить всегда» must retire the RE-ASK, not the safety net: the floor
+  // and the secret guard still run above the lift, and a command the owner
+  // never lifted still goes to the reviewer. The fake generate DENIES
+  // everything, so an "allow" proves the model was never consulted. The
+  // engine is pinned OFF — the owner's settings may run reviews on it and
+  // this seam must not spawn llama-server.
+  function capturingLog(): { logger: Logger; lines: string[] } {
+    const lines: string[] = [];
+    return { logger: { log: (line) => lines.push(line), logJSON: () => {} }, lines };
+  }
+
+  function tmpDirs(): [string, string, () => void] {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-lift-"));
+    return [
+      path.join(dir, "decisions.jsonl"),
+      path.join(dir, "allow-always.json"),
+      () => fs.rmSync(dir, { recursive: true, force: true }),
+    ];
+  }
+
+  async function evaluateWithLift(
+    sessionID: string,
+    action: string,
+    resources: string[],
+    stateFile: string,
+    decisionsFile: string,
+    cap = capturingLog(),
+  ): Promise<{ event: Evaluation; generateCalls: number; lines: string[] }> {
+    let generateCalls = 0;
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => [] as unknown[],
+      },
+      generate: {
+        text: async () => {
+          generateCalls += 1;
+          return { text: "DENY: the reviewer would have said no" };
+        },
+      },
+    };
+    const memory = loadAllowAlways(stateFile).memory;
+    const event: Evaluation = { sessionID, action, resources, effect: "ask" };
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = false;
+    try {
+      await evaluate(
+        ctx,
+        event,
+        {
+          reviewerModel: undefined,
+          reviewScope: "all",
+          policy: defaultPolicy(),
+          allowInProjectEdits: true,
+          allowAlways: memory,
+          file: decisionsFile,
+        },
+        cap.logger,
+      );
+    } finally {
+      settings.engineEnabled = prevEnabled;
+    }
+    return { event, generateCalls, lines: cap.lines };
+  }
+
+  it("a lifted evaluation is allowed without the reviewer, and the row says so", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-lift", "shell", ["make deploy"]);
+      const { event, generateCalls, lines } = await evaluateWithLift("s-lift", "shell", ["make deploy"], stateFile, decisionsFile);
+      assert.equal(event.effect, "allow");
+      assert.match(event.message ?? "", /allow-always/);
+      assert.equal(generateCalls, 0, "the owner already answered — no re-ask");
+      assert.ok(lines.some((line) => line.includes("allow-always")), "the lift is logged");
+      const [entry] = readDecisionLog(decisionsFile);
+      assert.equal(entry.verdict, "ALLOW");
+      assert.equal(entry.ruleId, "allow-always");
+      assert.equal(entry.reviewer, "owner");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("a command the owner did not lift still goes to the reviewer", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-lift-review", "shell", ["make deploy"]);
+      const { event, generateCalls } = await evaluateWithLift("s-lift-review", "shell", ["cargo test"], stateFile, decisionsFile);
+      assert.ok(generateCalls > 0, "the reviewer ran");
+      assert.notEqual(event.effect, "allow");
+      const [entry] = readDecisionLog(decisionsFile);
+      assert.notEqual(entry.ruleId, "allow-always");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("a lift from another session does not leak", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-other", "shell", ["make deploy"]);
+      const { generateCalls } = await evaluateWithLift("s-lift-leak", "shell", ["make deploy"], stateFile, decisionsFile);
+      assert.ok(generateCalls > 0, "a different session re-asks");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("the catastrophic floor still beats a lift", async () => {
+    const [decisionsFile, stateFile, cleanup] = tmpDirs();
+    try {
+      createAllowAlwaysMemory({ file: stateFile }).remember("s-lift-floor", "edit", ["/etc/passwd"]);
+      const { event, generateCalls } = await evaluateWithLift("s-lift-floor", "edit", ["/etc/passwd"], stateFile, decisionsFile);
+      assert.equal(event.effect, "deny");
+      assert.equal(generateCalls, 0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("without a lift memory the old behaviour stands", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-lift-none-"));
+    const file = path.join(dir, "decisions.jsonl");
+    let generateCalls = 0;
+    const ctx = {
+      session: {
+        get: async () => ({ location: { directory: "/repo" } }),
+        context: async () => [] as unknown[],
+      },
+      generate: {
+        text: async () => {
+          generateCalls += 1;
+          return { text: "DENY: no" };
+        },
+      },
+    };
+    const prevEnabled = settings.engineEnabled;
+    settings.engineEnabled = false;
+    try {
+      const event: Evaluation = { sessionID: "s-lift", action: "shell", resources: ["make deploy"], effect: "ask" };
+      await evaluate(
+        ctx,
+        event,
+        { reviewerModel: undefined, reviewScope: "all", policy: defaultPolicy(), allowInProjectEdits: true, file },
+        log,
+      );
+      assert.ok(generateCalls > 0, "no memory → the reviewer decides, as before #5");
+    } finally {
+      settings.engineEnabled = prevEnabled;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("setSessionModeRpc (task #11)", () => {
+  // The pill's override must survive a plugin reload: setSessionMode lands it
+  // on disk, and setup's loadSessionModes reads it back into a fresh map.
+  function tmpFile(): [string, () => void] {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "auto-mode-modefile-"));
+    return [path.join(dir, "session-modes.json"), () => fs.rmSync(dir, { recursive: true, force: true })];
+  }
+
+  function capturingLog(): { logger: Logger; lines: string[] } {
+    const lines: string[] = [];
+    return { logger: { log: (line) => lines.push(line), logJSON: () => {} }, lines };
+  }
+
+  it("flips the live override and writes the state file", () => {
+    const [file, cleanup] = tmpFile();
+    try {
+      const modes = new Map<string, SessionMode>();
+      setSessionModeRpc("s-1", "full-access", { modes, write: (m) => saveSessionModes(m, file), log: capturingLog().logger });
+      assert.equal(modes.get("s-1"), "full-access");
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { "s-1": "full-access" });
+      // A fresh plugin load reads the override back.
+      assert.equal(loadSessionModes(file).modes.get("s-1"), "full-access");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("rejects a mode this build does not know", () => {
+    const modes = new Map<string, SessionMode>();
+    assert.throws(
+      () => setSessionModeRpc("s-1", "yolo", { modes, write: () => true, log: capturingLog().logger }),
+      /unknown session mode/,
+    );
+    assert.equal(modes.size, 0);
+  });
+
+  it("logs a failed write instead of throwing — the override is live anyway", () => {
+    const modes = new Map<string, SessionMode>();
+    const cap = capturingLog();
+    setSessionModeRpc("s-1", "read-only", { modes, write: () => false, log: cap.logger });
+    assert.equal(modes.get("s-1"), "read-only");
+    assert.ok(cap.lines.some((line) => line.includes("write failed")), "the lost persistence is visible");
   });
 });

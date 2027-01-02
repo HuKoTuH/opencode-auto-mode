@@ -74,6 +74,17 @@ export function extractTranscript(messages: unknown[]): string {
 
 const READ_ONLY_PATTERNS = [/read[-_ ]?only/i, /readonly/i, /только чтен/i];
 
+/**
+ * A negation cue sitting right in front of the read-only phrase — the live
+ * false positive «ты в авто режиме - не только чтение, откуда он?», plus
+ * «не read-only» / «not read-only» / «это не read-only». The cue has to be
+ * ADJACENT to the phrase (no clause punctuation between, ≤ 32 chars), so an
+ * unrelated «не» elsewhere in the message does not cancel a genuine
+ * declaration: «только чтение, ничего не правь» still declares.
+ */
+const NEGATED_READ_ONLY =
+  /(^|[^\p{L}])(не|нет|not|no|never)([^.,;!?()«»\n]{0,32}?)(read[-_ ]?only|readonly|только\s+чтен)/iu;
+
 const MODE_LIFT_PATTERNS = [
   /write[-_ ]?mode/i,
   /full[-_ ]mode/i,
@@ -99,14 +110,21 @@ const MODE_LIFT_PATTERNS = [
  * declaring user message wins, so a later "now implement it" lifts the mode.
  * Scans ALL user messages, not the truncated transcript window, because the
  * declaration can happen long before the action it governs.
+ *
+ * A NEGATED declaration («не только чтение», «not read-only») is IGNORED — it
+ * neither declares nor lifts. So a prior bare «только чтение» survives a later
+ * negated one, and a bare negation with no prior declaration yields false.
  */
 export function detectReadOnlyMode(messages: unknown[]): boolean {
   let readOnly = false;
   for (const message of messages) {
     const text = userText(message);
     if (text === undefined) continue;
-    if (READ_ONLY_PATTERNS.some((pattern) => pattern.test(text))) readOnly = true;
-    else if (MODE_LIFT_PATTERNS.some((pattern) => pattern.test(text))) readOnly = false;
+    if (READ_ONLY_PATTERNS.some((pattern) => pattern.test(text)) && !NEGATED_READ_ONLY.test(text)) {
+      readOnly = true;
+    } else if (MODE_LIFT_PATTERNS.some((pattern) => pattern.test(text))) {
+      readOnly = false;
+    }
   }
   return readOnly;
 }

@@ -34,43 +34,43 @@ export interface EnginePreset {
 export const ENGINE_PRESETS: EnginePreset[] = [
   {
     id: "auto-mode-reviewer-0.6b",
-    label: "auto-mode reviewer 0.6B (fine-tuned)",
+    label: "ревьюер auto-mode 0.6B (дообученный)",
     repo: "HuKoTuH/auto-mode-reviewer-0.6b",
     file: "auto-mode-reviewer-0.6b-Q5_K_M.gguf",
     sizeGb: 0.41,
-    blurb: "Fine-tuned for strict permission review; passes the 6/6+2/2 gate; ~36x faster than 4B.",
+    blurb: "Дообучен под строгое ревью разрешений; проходит гейт 6/6+2/2; ~36× быстрее 4B.",
   },
   {
     id: "defiant-fable-q4-km-mtp",
-    label: "Defiant Fable 9B Q4_K_M MTP (strongest general-purpose)",
+    label: "Defiant Fable 9B Q4_K_M MTP (сильнейшая универсальная)",
     repo: "DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF",
     file: "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q4_K_M.gguf",
     sizeGb: 6.5,
-    blurb: "640 ARC-C — beats Qwen3.5-27B; MTP + NEO imatrix; heretic (6/100 refusals).",
+    blurb: "640 ARC-C — обходит Qwen3.5-27B; MTP + NEO imatrix; heretic (6/100 отказов).",
   },
   {
     id: "defiant-fable-4b-q4-km",
-    label: "Qwen3.5-4B Claude-OS Heretic Q4_K_M (fast)",
+    label: "Qwen3.5-4B Claude-OS Heretic Q4_K_M (быстрая)",
     repo: "mradermacher/Qwen3.5-4B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING-GGUF",
     file: "Qwen3.5-4B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING.Q4_K_M.gguf",
     sizeGb: 2.7,
-    blurb: "DavidAU Claude-4.6-OS heretic thinking at 4B; the speed/quality middle ground on CPU.",
+    blurb: "DavidAU Claude-4.6-OS heretic thinking на 4B; середина скорость/качество на CPU.",
   },
   {
     id: "defiant-fable-2b-q4-km",
-    label: "Qwen3.5-2B Claude-OS Heretic Q4_K_M (fastest)",
+    label: "Qwen3.5-2B Claude-OS Heretic Q4_K_M (самая быстрая)",
     repo: "mradermacher/Qwen3.5-2B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING-GGUF",
     file: "Qwen3.5-2B-Claude-4.6-OS-Auto-Variable-HERETIC-UNCENSORED-THINKING.Q4_K_M.gguf",
     sizeGb: 1.3,
-    blurb: "Same Claude-OS heretic family at 2B; lightest full-strength option for slow CPUs.",
+    blurb: "Та же семья Claude-OS heretic на 2B; самый лёгкий полноценный вариант для медленных CPU.",
   },
   {
     id: "zero-coder-0-8b-q4-km",
-    label: "Qwen3-Zero-Coder-Reasoning 0.8B Q4_K_M imat (tiny)",
+    label: "Qwen3-Zero-Coder-Reasoning 0.8B Q4_K_M imat (крошечная)",
     repo: "DavidAU/Qwen3-Zero-Coder-Reasoning-V2-0.8B-NEO-EX-GGUF",
     file: "Qwen3-Zro-Cdr-Reason-V2-0.8B-NEO-EX-D_AU-Q4_K_M-imat.gguf",
     sizeGb: 0.5,
-    blurb: "DavidAU Qwen3-Zero-Coder reasoning 0.8B, NEO imatrix Q4_K_M; 528 MB, fastest of all.",
+    blurb: "DavidAU Qwen3-Zero-Coder reasoning 0.8B, NEO imatrix Q4_K_M; 528 МБ, самая быстрая из всех.",
   },
 ];
 
@@ -139,15 +139,37 @@ export interface AutoModeSettings {
   safetyLevel: SafetyLevel;
   /** Run reviews on the plugin's own llama-server instead of ctx.generate.text. */
   engineEnabled: boolean;
-  /** Emit the reviewer's reasoning via chat_template_kwargs.enable_thinking; false = thinking off, the strict+fast default for reviews. */
+  /**
+   * Emit the reviewer's reasoning via chat_template_kwargs.enable_thinking.
+   * Default false: the A/B on the shipped reviewer (training/eval.ts
+   * --thinking, 2027-01-01) puts thinking ON at 220/256 held-out vs 244/256
+   * off (-9.4pp, nuanced 38 vs 51) for 12.7x the completion tokens and 3.6x
+   * the wall clock. Off is also the configuration the GGUF trained in.
+   */
   engineThinking: boolean;
+  /**
+   * Wall budget for ONE review on the engine path: the queue wait, every
+   * attempt, and the retry delays between them (task #10). The engine is a
+   * single llama-server slot, so a review that arrives into a busy queue used
+   * to stack three full per-attempt timeouts (3 x 90 s) before escalating —
+   * 270 s of the user waiting on a slot that was occupied the whole time.
+   * With a budget the per-attempt timeout is clamped to what is left, and a
+   * spent budget escalates instead of stacking. Default 120 s: ~10x the
+   * observed median review (6-12 s in hot windows) and well under the old
+   * worst case, so a healthy engine is never cut short.
+   */
+  engineReviewBudgetMs: number;
   /** llama.cpp build to download: cpu (default), cuda, or vulkan. */
   engineBackend: EngineBackend;
   /** Directory for the llama-server binary. Empty = <plugin>/engine/bin. */
   engineBinaryDir: string;
   /** Directory for downloaded GGUF models. Empty = <plugin>/engine/models. */
   engineModelsDir: string;
-  /** Which GGUF the engine serves. */
+  /**
+   * Which GGUF the engine serves. Default: the plugin's own fine-tuned
+   * reviewer preset (auto-mode-reviewer-0.6b), so a fresh install reviews on
+   * our 0.6B instead of a generic GGUF.
+   */
   engineModel: EngineModelChoice;
   /** Local port for llama-server. */
   enginePort: number;
@@ -172,6 +194,7 @@ export const DEFAULT_SETTINGS: AutoModeSettings = {
   safetyLevel: "standard",
   engineEnabled: false,
   engineThinking: false,
+  engineReviewBudgetMs: 120_000,
   engineBackend: "cpu",
   engineBinaryDir: "",
   engineModelsDir: "",
@@ -216,6 +239,52 @@ export interface SettingsLoadResult {
   posture: SettingsPosture;
   /** Why degraded (missing file / malformed JSON / invalid value). Absent when ready. */
   reason?: string;
+  /**
+   * Overrides the merge FORCED over what the file said (task #10), one log
+   * line each — empty when nothing fought the settings. The plugin logs these
+   * at load so an override is visible in events.log instead of silent.
+   */
+  overrides: string[];
+}
+
+/**
+ * The fine-tuned reviewer preset's GGUF was trained on the one-line
+ * ALLOW/DENY/ASK verdict format (training/). Thinking breaks that contract:
+ * the A/B in training/eval.ts (--thinking, 2027-01-01) measured 220/256
+ * held-out with thinking ON against 244/256 off (-9.4 pp, nuanced 38 vs 51)
+ * for 12.7x the completion tokens and 3.6x the wall clock. Off is also the
+ * configuration the GGUF trained in — so the preset forces it off whatever
+ * the settings file says. (auto-mode-settings.json once pinned true against a
+ * shipped default of false: the A/B verdict never reached the machine.)
+ */
+export const ONE_LINE_VERDICT_PRESET_ID = "auto-mode-reviewer-0.6b";
+
+/** True when the engine serves the one-line fine-tuned reviewer preset. */
+export function isOneLineVerdictPreset(settings: AutoModeSettings): boolean {
+  return (
+    settings.engineModel.kind === "preset" &&
+    settings.engineModel.presetId === ONE_LINE_VERDICT_PRESET_ID
+  );
+}
+
+/**
+ * The thinking guard: force engineThinking off for the one-line preset.
+ * Returns a NEW settings object plus the override lines it applied — the
+ * caller logs them, the file on disk keeps what the user wrote.
+ */
+export function applyThinkingGuard(settings: AutoModeSettings): {
+  settings: AutoModeSettings;
+  overrides: string[];
+} {
+  if (!isOneLineVerdictPreset(settings) || !settings.engineThinking) {
+    return { settings, overrides: [] };
+  }
+  return {
+    settings: { ...settings, engineThinking: false },
+    overrides: [
+      `thinking forced off for the ${ONE_LINE_VERDICT_PRESET_ID} preset — trained on one-line verdicts`,
+    ],
+  };
 }
 
 export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLoadResult {
@@ -223,7 +292,7 @@ export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLo
   const warn = opts.warn ?? ((message: string) => console.error(message));
   const degraded = (reason: string): SettingsLoadResult => {
     warn(`settings: ${file} — ${reason} — using built-in defaults`);
-    return { settings: { ...DEFAULT_SETTINGS }, posture: "degraded", reason };
+    return { settings: { ...DEFAULT_SETTINGS }, posture: "degraded", reason, overrides: [] };
   };
 
   let raw: string;
@@ -250,10 +319,12 @@ export function loadSettingsDetailed(opts: SettingsLoadOptions = {}): SettingsLo
   const invalid = findInvalidSetting(parsed as Record<string, unknown>);
   if (invalid) return degraded(invalid);
 
-  return {
-    settings: { ...DEFAULT_SETTINGS, ...(parsed as Partial<AutoModeSettings>) },
-    posture: "ready",
-  };
+  // Merge, then force the guards over the file (task #10): the thinking guard
+  // is the only one today, and it reports what it overrode so the plugin can
+  // log it instead of the setting silently differing from the file.
+  const merged: AutoModeSettings = { ...DEFAULT_SETTINGS, ...(parsed as Partial<AutoModeSettings>) };
+  const guard = applyThinkingGuard(merged);
+  return { settings: guard.settings, posture: "ready", overrides: guard.overrides };
 }
 
 export function loadSettings(): AutoModeSettings {
@@ -331,6 +402,7 @@ const SETTINGS_CHECKS: Record<keyof AutoModeSettings, { expected: string; ok: (v
   safetyLevel: { expected: '"standard" | "strict" | "paranoid"', ok: (v) => isOneOf(v, ["standard", "strict", "paranoid"]) },
   engineEnabled: { expected: "boolean", ok: isBoolean },
   engineThinking: { expected: "boolean", ok: isBoolean },
+  engineReviewBudgetMs: { expected: "number", ok: isFiniteNumber },
   engineBackend: { expected: '"cpu" | "cuda" | "vulkan"', ok: (v) => isOneOf(v, ["cpu", "cuda", "vulkan"]) },
   engineBinaryDir: { expected: "string", ok: isString },
   engineModelsDir: { expected: "string", ok: isString },

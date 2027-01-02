@@ -538,3 +538,176 @@ export async function stopEngine(): Promise<void> {
 export function resetEngineSingleton(): void {
   engineScope()[ENGINE_SLOT] = undefined;
 }
+
+// ---------------------------------------------------------------------------
+// Review queue: observability + busy escalation (task #10)
+// ---------------------------------------------------------------------------
+// Field evidence (live windows): the engine is ONE llama-server slot. Under
+// load reviews queue behind each other and a queued review could eat three
+// 90 s timeouts before escalating — 270 s of the user waiting on a slot that
+// was busy the whole time — while events.log recorded nothing about the
+// queue, so "queued behind a busy engine" and "engine actually stuck" were
+// indistinguishable. The pieces below report the queue per review and give
+// the review a wall budget that routes it to the host reviewer instead of
+// stacking timeouts on a contended slot.
+
+/** Queue depth and slot occupancy at a moment in time. */
+export interface EngineQueueState {
+  /** Reviews waiting for the slot (the running one is not counted here). */
+  queued: number;
+  /** Reviews running right now — 1 means the single slot is occupied. */
+  inFlight: number;
+}
+
+/** What the queue knew about a review: what it waited behind, and how long. */
+export interface EngineQueueArrival {
+  /** ms timestamp the review was enqueued — the wall budget starts here. */
+  queuedAt: number;
+  /** Reviews already queued when this one arrived: its wait comes from them. */
+  ahead: number;
+  /** Reviews still waiting behind it when it was admitted. */
+  behind: number;
+  /** Slot occupancy on arrival (1 = the engine was already serving). */
+  inFlight: number;
+  /** ms from enqueue to admission. */
+  waitedMs: number;
+}
+
+export interface EngineQueueOptions {
+  /** Serialize the reviews so the single slot is not saturated (default true). */
+  serialize?: boolean;
+  /** Fires when the review is admitted, with what the queue knew about it. */
+  onAdmit?: (arrival: EngineQueueArrival) => void;
+}
+
+export interface EngineQueue {
+  /** Run `fn` as the next review; `serialize: false` runs it immediately. */
+  run<T>(fn: () => Promise<T>, opts?: EngineQueueOptions): Promise<T>;
+  /** Current queue depth and slot occupancy — the busy check. */
+  state(): EngineQueueState;
+}
+
+/**
+ * The review queue the engine path serializes on. Same contract as the old
+ * `serializeReview` (one review at a time, a failure never wedges the chain),
+ * plus the two things the engine needs to be diagnosable: a live `state()`
+ * and an admission report per review.
+ */
+export function createEngineQueue(): EngineQueue {
+  /** Reviews waiting for the slot; the running one is counted in inFlight. */
+  let queued = 0;
+  /** Reviews running right now. */
+  let inFlight = 0;
+  /** Tail of the serialized chain — every run() links onto it. */
+  let chain: Promise<unknown> = Promise.resolve();
+
+  const run = <T>(fn: () => Promise<T>, opts: EngineQueueOptions = {}): Promise<T> => {
+    const serialize = opts.serialize ?? true;
+    const queuedAt = Date.now();
+    const ahead = queued;
+    const inFlightOnArrival = inFlight;
+    queued++;
+    const body = async (): Promise<T> => {
+      queued--;
+      inFlight++;
+      opts.onAdmit?.({ queuedAt, ahead, behind: queued, inFlight: inFlightOnArrival, waitedMs: Date.now() - queuedAt });
+      try {
+        return await fn();
+      } finally {
+        inFlight--;
+      }
+    };
+    const result = serialize ? chain.then(body, body) : body();
+    // The chain survives a rejection: the next review still runs.
+    if (serialize) chain = result.then(() => {}, () => {});
+    return result;
+  };
+
+  return { run, state: () => ({ queued, inFlight }) };
+}
+
+/**
+ * The wall budget for ONE review on the engine path: queue wait + every
+ * attempt + the retry delays between them. `startedAt` is when the review was
+ * ENQUEUED, so time spent waiting for the slot counts against the budget.
+ */
+export interface EngineReviewBudget {
+  /** Total wall the review may spend, ms (settings.engineReviewBudgetMs). */
+  totalMs: number;
+  /** Per-attempt timeout, ms — the ceiling the budget clamps to. */
+  attemptTimeoutMs: number;
+  /** ms timestamp the review's clock started. */
+  startedAt: number;
+}
+
+/** Where a review runs once the engine is up. */
+export interface EngineRoute {
+  /** "engine" = the local reviewer; "host" = the host reviewer path. */
+  route: "engine" | "host";
+  /** Why the host path took it. Absent when the route is "engine". */
+  reason?: "busy" | "budget";
+}
+
+/**
+ * Per-attempt timeout for the next engine attempt: the configured timeout
+ * clamped to what is left of the wall budget. 0 means the budget is spent —
+ * the caller stops retrying instead of stacking another full timeout.
+ */
+export function attemptTimeoutMs(budget: EngineReviewBudget, now: number = Date.now()): number {
+  return Math.max(0, Math.min(budget.attemptTimeoutMs, budget.totalMs - (now - budget.startedAt)));
+}
+
+/**
+ * Route a review that reached the engine path.
+ *
+ * "host" (the host reviewer, ctx.generate.text) on either trigger:
+ *  - busy: the engine was not idle when the review arrived — reviews were
+ *    already queued ahead of it, or a generation was in flight. Stacking
+ *    three timeouts behind a contended slot buys nothing (field evidence: a
+ *    queued review ate 90 s x 3 while the engine served someone else).
+ *  - budget: the review's wall budget is spent.
+ * Otherwise "engine", with the attempt timeout clamped to the budget left.
+ */
+export function routeEngineReview(
+  arrival: EngineQueueArrival | undefined,
+  budget: EngineReviewBudget,
+  now: number = Date.now(),
+): EngineRoute {
+  if (attemptTimeoutMs(budget, now) <= 0) return { route: "host", reason: "budget" };
+  if (arrival !== undefined && (arrival.ahead > 0 || arrival.inFlight > 0)) {
+    return { route: "host", reason: "busy" };
+  }
+  return { route: "engine" };
+}
+
+/**
+ * The observability record for one engine review — ONE events.log line per
+ * review. `enableThinking` is the flag the engine ACTUALLY sent (the thinking
+ * guard already ran at settings merge), so a live window can be attributed to
+ * the thinking configuration directly instead of by inference; the queue
+ * fields tell "queued behind a busy engine" (ahead > 0, waitedMs large) from
+ * "engine actually stuck" (ahead 0, and the attempt timed out anyway).
+ */
+export interface EngineReviewRecord {
+  enableThinking: boolean;
+  route: "engine" | "host";
+  reason?: "busy" | "budget";
+  ahead: number;
+  inFlight: number;
+  waitedMs: number;
+}
+
+export function engineReviewRecord(
+  settings: AutoModeSettings,
+  arrival: EngineQueueArrival | undefined,
+  route: EngineRoute,
+): EngineReviewRecord {
+  return {
+    enableThinking: settings.engineThinking,
+    route: route.route,
+    ...(route.reason !== undefined ? { reason: route.reason } : {}),
+    ahead: arrival?.ahead ?? 0,
+    inFlight: arrival?.inFlight ?? 0,
+    waitedMs: arrival?.waitedMs ?? 0,
+  };
+}

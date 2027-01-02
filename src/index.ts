@@ -19,9 +19,31 @@ import {
   type AutoModeSettings,
   type SafetyLevel,
 } from "./settings.js";
-import { AutoMode } from "./rpc.js";
+import { AutoMode, SESSION_MODES, type SessionMode } from "./rpc.js";
+import {
+  foldPermissionEvent,
+  loadAllowAlways,
+  loadSessionModes,
+  saveSessionModes,
+  type AllowAlwaysMemory,
+  type PendingAsk,
+  type PermissionEvent,
+  type SessionModesLoad,
+} from "./sessionState.js";
 import { scanResultContent, withInjectionWarning } from "./probe.js";
-import { getEngine, stopEngine, PLUGIN_ROOT, type EngineDeps, type EngineHandle } from "./engine.js";
+import {
+  getEngine,
+  stopEngine,
+  PLUGIN_ROOT,
+  createEngineQueue,
+  routeEngineReview,
+  attemptTimeoutMs,
+  engineReviewRecord,
+  type EngineDeps,
+  type EngineHandle,
+  type EngineQueueArrival,
+  type EngineReviewBudget,
+} from "./engine.js";
 import { buildEngineReviewPrompt } from "./reviewPrompt.js";
 import {
   buildStage1Prompt,
@@ -40,7 +62,10 @@ import {
 // A missing/broken file degrades to DEFAULT_SETTINGS with one stderr warning
 // (loadSettingsDetailed) — it never locks the agent out.
 const settingsResult = loadSettingsDetailed();
-const settings = settingsResult.settings;
+/** Exported as a TEST SEAM: the guard-order tests flip `secretProtection`
+ * around it — the settings file is gitignored and differs per machine (the
+ * owner's local copy may carry false while a clean clone gets the default). */
+export const settings = settingsResult.settings;
 const REVIEW_TIMEOUT_MS = settings.reviewTimeoutMs;
 const CONTEXT_TIMEOUT_MS = settings.contextTimeoutMs;
 const MAX_REVIEW_ATTEMPTS = settings.maxReviewAttempts;
@@ -59,16 +84,11 @@ const sessionInfoCache = new Map<string, SessionInfo>();
 // asks queue behind each other instead of saturating the server and blowing
 // the per-attempt timeout (observed: four skill-load reviews fired within
 // 15 ms all timed out at 30 s, while serial reviews finished in 2-4 s).
-let reviewQueue: Promise<void> = Promise.resolve();
-
-function serializeReview<T>(run: () => Promise<T>): Promise<T> {
-  const result = reviewQueue.then(run, run);
-  reviewQueue = result.then(
-    () => {},
-    () => {},
-  );
-  return result;
-}
+// The queue also REPORTS itself (task #10): every review carries what the
+// queue knew about it on arrival, which the engine path logs and the busy
+// check uses to route a contended review to the host reviewer instead of
+// stacking timeouts on the one llama-server slot.
+const reviewQueue = createEngineQueue();
 
 interface SessionInfo {
   dir: string | undefined;
@@ -83,6 +103,10 @@ export default Plugin.define({
     log.log(
       `settings posture: ${settingsResult.posture}${settingsResult.reason ? ` (${settingsResult.reason})` : ""}`,
     );
+    // Guards the merge FORCED over the settings file (task #10 — the 0.6B
+    // thinking guard). Logged here so an override is visible in events.log
+    // instead of the effective setting silently differing from the file.
+    for (const override of settingsResult.overrides) log.log(`settings: ${override}`);
 
     const options = ctx.options as {
       model?: ReviewerModel;
@@ -105,7 +129,42 @@ export default Plugin.define({
     // or the server restarts; a session without an override uses transcript
     // detection exactly as before — the text-declaration patterns in
     // transcript.ts keep working only while no override is set.
-    const sessionModes = new Map<string, "auto" | "read-only">();
+    //
+    // Task #11: the map is PERSISTED, not rebuilt empty on every plugin load —
+    // the config watcher reloads the plugin on writes inside the watched dirs,
+    // and each reload used to wipe the owner's mode mid-battle (the root cause
+    // of "режим слетает"). Load the state file first; a missing or malformed
+    // file degrades to an empty map (detection decides), and the outcome is
+    // logged so a silent revert is diagnosable from events.log.
+    const modesLoad: SessionModesLoad = loadSessionModes();
+    const sessionModes = modesLoad.modes;
+    log.log(
+      modesLoad.problem === undefined
+        ? `session modes restored: ${sessionModes.size} override(s)`
+        : `session modes: ${modesLoad.problem} state file — starting empty`,
+    );
+
+    // Task #5 — «Разрешить всегда» sticks per session. The evaluate hook does
+    // NOT carry the user's choice (PermissionEvaluation is the plugin's
+    // one-way verdict channel); the choice arrives on the host's event bus as
+    // permission.asked → permission.replied { reply: "once"|"always"|"reject"
+    // }. Pump those events into the lift memory below, and consult it inside
+    // evaluate() before the reviewer runs.
+    const allowAlwaysLoad = loadAllowAlways();
+    const allowAlways = allowAlwaysLoad.memory;
+    log.log(
+      allowAlwaysLoad.problem === undefined
+        ? `allow-always restored: ${allowAlways.size()} lift(s)`
+        : `allow-always: ${allowAlwaysLoad.problem} state file — starting empty`,
+    );
+    const pendingAsks = new Map<string, PendingAsk>();
+    const eventsAbort = new AbortController();
+    void pumpPermissionEvents(
+      ctx.event.subscribe({ types: ["permission.asked", "permission.replied"], signal: eventsAbort.signal }),
+      pendingAsks,
+      allowAlways,
+      log,
+    );
 
     // Detection cache for getSessionMode (PR #10 review, item 5): the TUI
     // footer polls it every second and detection re-reads the whole session
@@ -118,7 +177,7 @@ export default Plugin.define({
 
     const permissionRegistration = await ctx.permission.hook("evaluate", async (event) => {
       try {
-        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, modeOverride: sessionModes.get(event.sessionID) }, log);
+        await evaluate(ctx, event, { reviewerModel, reviewScope, policy, allowInProjectEdits, modeOverride: sessionModes.get(event.sessionID), allowAlways }, log);
       } catch (err) {
         log.logJSON("hook error", { error: String(err) });
         throw err;
@@ -169,7 +228,7 @@ export default Plugin.define({
       },
       setSessionMode: async (input) => {
         const { sessionId, mode } = input as { sessionId: string; mode: string };
-        sessionModes.set(sessionId, mode === "read-only" ? "read-only" : "auto");
+        setSessionModeRpc(sessionId, mode, { modes: sessionModes, write: saveSessionModes, log });
         return {};
       },
     });
@@ -181,6 +240,7 @@ export default Plugin.define({
     warmStartEngine(settings, log);
 
     return () => {
+      eventsAbort.abort();
       void permissionRegistration.dispose();
       void toolRegistration.dispose();
       void rpcRegistration.dispose();
@@ -210,6 +270,69 @@ export function saveSettingsRpc(settings: AutoModeSettings, seam?: SaveSettingsS
   if (!write(settings)) throw new Error("settings file write failed");
 }
 
+export interface SetSessionModeSeam {
+  /** The live override map the RPC mutates (setup's sessionModes). */
+  modes: Map<string, SessionMode>;
+  /** The persist: production `saveSessionModes`; tests inject the failure. */
+  write: (modes: Map<string, SessionMode>) => boolean;
+  log: ReturnType<typeof createLogger>;
+}
+
+/**
+ * The setSessionMode RPC body, extracted for tests (same seam style as
+ * saveSettingsRpc): validate the mode, flip the live override, and land it on
+ * disk (task #11) so a plugin reload or a server restart does not revert the
+ * mode mid-battle. A FAILED WRITE IS LOGGED, NOT THROWN — unlike the settings
+ * save, where the value only exists on disk: here the override is already live
+ * in memory and keeps working for this session, so only its persistence is
+ * lost and the pill must not toast a failure over a mode that did change.
+ */
+export function setSessionModeRpc(sessionId: string, mode: string, seam: SetSessionModeSeam): void {
+  if (!(SESSION_MODES as readonly string[]).includes(mode)) {
+    throw new Error(`unknown session mode: ${mode}`);
+  }
+  seam.modes.set(sessionId, mode as SessionMode);
+  if (!seam.write(seam.modes)) {
+    seam.log.log("session mode override: state file write failed — it will not survive a reload");
+  }
+}
+
+/**
+ * Task #5 — pump the host's permission events into the lift memory.
+ *
+ * WHY THE EVENT BUS AND NOT THE HOOK: the `permission.evaluate` hook event
+ * (PermissionEvaluation) carries the evaluation and the plugin's verdict
+ * channel — never the user's answer. The answer is published as
+ * `permission.asked` (id, sessionID, action, resources) followed by
+ * `permission.replied` (sessionID, requestID, reply: "once"|"always"|"reject"),
+ * so the ask is cached and folded when the reply lands
+ * (foldPermissionEvent, src/sessionState.ts). A reply of "always" records the
+ * fingerprint; "once"/"reject" record nothing.
+ *
+ * Runs for the lifetime of the plugin and stops on dispose (the abort signal
+ * passed to subscribe). A stopped pump is logged, not thrown — the gate keeps
+ * working without the memory, it just asks again. The iterable is a parameter
+ * (not the context) so the fold loop is testable without a host.
+ */
+async function pumpPermissionEvents(
+  events: AsyncIterable<PermissionEvent>,
+  pendingAsks: Map<string, PendingAsk>,
+  memory: AllowAlwaysMemory,
+  log: ReturnType<typeof createLogger>,
+): Promise<void> {
+  try {
+    for await (const event of events) {
+      if (event.type !== "permission.asked" && event.type !== "permission.replied") continue;
+      if (foldPermissionEvent(pendingAsks, memory, event)) {
+        log.log(`allow-always: recorded a lift from permission.replied "always"`);
+      }
+    }
+    log.log("allow-always: event pump ended");
+  } catch (err) {
+    log.log(`allow-always: event pump stopped (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
 interface EvaluateDeps {
   reviewerModel: ReviewerModel | undefined;
   reviewScope: "all" | "prompts";
@@ -217,12 +340,22 @@ interface EvaluateDeps {
   allowInProjectEdits: boolean;
   readOnly?: boolean;
   /**
-   * The per-session mode override (the GUI composer pill, set via
-   * setSessionMode). When set it WINS over transcript detection in both
-   * directions — the pill is the user's explicit declaration; detection is
-   * the fallback for sessions that never touched it (PR #10 review).
+   * The per-session mode override (the GUI composer pill, the TUI toggle,
+   * set via setSessionMode). When set it WINS over transcript detection —
+   * the pill is the user's explicit declaration; detection is the fallback
+   * for sessions that never touched it (PR #10 review). Detection only
+   * produces "auto" | "read-only"; "all-edits" and "full-access" are
+   * explicit choices and never detected.
    */
-  modeOverride?: "auto" | "read-only";
+  modeOverride?: SessionMode;
+  /**
+   * Task #5 — the owner's «Разрешить всегда» lifts (src/sessionState.ts).
+   * When this session already lifted this EXACT evaluation (same action +
+   * same resources), evaluate() allows it without the reviewer: the host
+   * asked once, the owner answered "always", and asking again is the bug.
+   * Absent in tests that pin the pre-#5 behaviour.
+   */
+  allowAlways?: AllowAlwaysMemory;
   /** Test seam: alternate decisions.jsonl for the rows this evaluation writes (same style as DecisionContext.file). */
   file?: string;
 }
@@ -239,6 +372,15 @@ export async function evaluate(
   deps: EvaluateDeps,
   log: ReturnType<typeof createLogger>,
 ): Promise<void> {
+  // full-access: the gate is off — every permission allows without the
+  // reviewer, floor included. The override is the whole story: no session
+  // lookup, no transcript, no classification.
+  if (deps.modeOverride === "full-access") {
+    log.log("session mode: full-access (explicit override) — gate off");
+    event.effect = "allow";
+    event.message = "full-access mode: gate off";
+    return;
+  }
   const info = await sessionInfoFor(ctx, event.sessionID, log);
   const projectDir = info.dir;
   const reviewerModel = deps.reviewerModel ?? info.model;
@@ -253,11 +395,16 @@ export async function evaluate(
   // PR #10 review: the composer pill's explicit override (sessionModes, set
   // via setSessionMode) wins over transcript detection — in BOTH directions,
   // including lifting read-only back to auto. Without an override the
-  // detection runs exactly as before.
+  // detection runs exactly as before. Detection only produces "auto" or
+  // "read-only"; "all-edits" and "full-access" arrive via the override only.
   const detected = messages ? detectReadOnlyMode(messages) : false;
-  const readOnly = deps.modeOverride !== undefined ? deps.modeOverride === "read-only" : detected;
+  const mode: SessionMode =
+    deps.modeOverride !== undefined ? deps.modeOverride : detected ? "read-only" : "auto";
+  const readOnly = mode === "read-only";
   if (readOnly) {
-    log.log(`session mode: read-only (${deps.modeOverride !== undefined ? "explicit override" : "user-declared"})`);
+    log.log(`session mode: read-only (${deps.modeOverride !== undefined ? "explicit override" : "detected"})`);
+  } else if (mode === "all-edits") {
+    log.log("session mode: all-edits (explicit override) — edits allowed anywhere");
   }
   const classification = classify(event.action, event.resources, {
     projectDir: deps.allowInProjectEdits ? projectDir : undefined,
@@ -293,7 +440,7 @@ export async function evaluate(
   // The context the deterministic rows carry (Step 4): who decided, the
   // session mode, the project dir — plus the test seam's log file when set.
   const guardBase = {
-    mode: readOnly ? "read-only" : "auto",
+    mode,
     projectDir,
     ...(deps.file !== undefined ? { file: deps.file } : {}),
   };
@@ -330,6 +477,40 @@ export async function evaluate(
     }
   }
 
+  // Task #5 — «Разрешить всегда»: this session already lifted this EXACT
+  // evaluation (the host asked, the owner answered "always", and the reply was
+  // folded into the memory by pumpPermissionEvents). The floor and the secret
+  // guard ran above, so a lift cannot smuggle a catastrophic target or a
+  // secret path past the deterministic net — it only retires the REVIEWER,
+  // which is the re-ask the owner was complaining about. A non-matching
+  // command falls through to the tiers and the model untouched.
+  if (deps.allowAlways?.has(event.sessionID, event.action, event.resources)) {
+    const liftID = `allow-always-${Date.now()}-${reviewCounter++}`;
+    log.log(`allow-always: ${event.action} ${event.resources.join(" ")} — lifted by the owner, no review`);
+    event.effect = "allow";
+    event.message = "allow-always: previously lifted by the owner";
+    recordDecision({ requestID: liftID, sessionID: event.sessionID, decision: "allow", reason: event.message, at: Date.now() });
+    persistVerdict(
+      event,
+      { decision: "allow", reason: "previously lifted by the owner", ruleId: "allow-always" },
+      { ...guardBase, reviewer: OWNER_REVIEWER },
+    );
+    noteApproval(event.sessionID);
+    return;
+  }
+
+  // all-edits: the owner lifted the trusted boundary for edits — edit/write
+  // allow ANYWHERE (in- or out-of-project), no reviewer, no tier. Everything
+  // else keeps the full flow below. The floor and the secret guard above ran
+  // first, so the dangerous edits still deny ("опасное всё ещё DENY": a
+  // catastrophic target or a secret path blocks even here).
+  if (mode === "all-edits" && (event.action === "edit" || event.action === "write")) {
+    log.log(`all-edits: ${event.action} allowed anywhere without review`);
+    event.effect = "allow";
+    event.message = "all-edits mode: edits allowed anywhere";
+    return;
+  }
+
   if (classification.tier === "auto-deny") {
     // Durable log (Step 4): a tier auto-deny is a finalized deterministic
     // verdict, so it gets audited like the floor's — with the tier's own
@@ -355,17 +536,30 @@ export async function evaluate(
 
   if (deps.reviewScope === "prompts" && event.effect !== "ask") return;
 
-  const run = () =>
-    reviewWithLLM(ctx, event, { ...deps, reviewerModel, readOnly }, projectDir, log, messages);
   // With a second engine slot (Strata parallel=2), the reviewer request takes
   // slot 1 and the chat keeps its cached conversation in slot 0 — no need to
   // serialize. Without it, reviews queue behind each other so a single slot
-  // is not saturated.
-  if (settings.useSecondSlotForReviewer) {
-    await run();
-  } else {
-    await serializeReview(run);
-  }
+  // is not saturated. Either way the queue REPORTS what it knew about this
+  // review when it arrived (task #10): the engine path logs it, and a review
+  // that arrived into a busy engine is routed to the host reviewer instead of
+  // stacking timeouts on the one llama-server slot.
+  let admission: EngineQueueArrival | undefined;
+  const run = () =>
+    reviewWithLLM(
+      ctx,
+      event,
+      { ...deps, reviewerModel, readOnly },
+      projectDir,
+      log,
+      messages,
+      admission,
+    );
+  await reviewQueue.run(run, {
+    serialize: !settings.useSecondSlotForReviewer,
+    onAdmit: (arrival) => {
+      admission = arrival;
+    },
+  });
 }
 
 export interface Evaluation {
@@ -478,6 +672,14 @@ async function reviewWithLLM(
   projectDir: string | undefined,
   log: ReturnType<typeof createLogger>,
   messages: unknown[] | undefined,
+  /**
+   * What the review queue knew about this review when it arrived and was
+   * admitted (task #10): reviews ahead of it, slot occupancy, how long it
+   * waited. The engine path logs it and routes a review that arrived into a
+   * busy engine to the host reviewer. Undefined when the review did not come
+   * through the queue (no engine, or a seam calling this directly).
+   */
+  admission?: EngineQueueArrival,
 ): Promise<void> {
   log.log("reviewing...");
 
@@ -513,40 +715,60 @@ async function reviewWithLLM(
   if (settings.engineEnabled) {
     const engine = await tryEngine(log);
     if (engine) {
-      const { system, user } = buildEngineReviewPrompt(req, deps.policy, settings.safetyLevel);
-      const result = await attemptReview(ctx, user, deps.reviewerModel, log, system);
-      if (!result) {
-        return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log, {
-          reviewer: engineReviewerLabel(),
-          mode: deps.readOnly ? "read-only" : "auto",
-          projectDir,
-          ...(deps.file !== undefined ? { file: deps.file } : {}),
+      // Queue-aware budget (task #10): the review's clock starts when it is
+      // ENQUEUED, so time spent waiting for the single slot counts against the
+      // budget. A review that arrived into a busy engine — or one whose budget
+      // is spent — takes the host reviewer path below instead of stacking
+      // per-attempt timeouts on a slot that is already busy.
+      const budget: EngineReviewBudget = {
+        totalMs: settings.engineReviewBudgetMs,
+        attemptTimeoutMs: REVIEW_TIMEOUT_MS,
+        startedAt: admission?.queuedAt ?? Date.now(),
+      };
+      const route = routeEngineReview(admission, budget);
+      // ONE line per engine review (task #10): the enable_thinking flag the
+      // engine actually sent, the route it took, and the queue state it
+      // arrived into — so a hang is diagnosable as "queued behind a busy
+      // engine" instead of "engine stuck", and a live window can be
+      // attributed to the thinking configuration directly.
+      log.logJSON("engine review", engineReviewRecord(settings, admission, route));
+      if (route.route === "engine") {
+        const { system, user } = buildEngineReviewPrompt(req, deps.policy, settings.safetyLevel);
+        const result = await attemptReview(ctx, user, deps.reviewerModel, log, { system, budget });
+        if (!result) {
+          return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, {
+            reviewer: engineReviewerLabel(),
+            mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
+            projectDir,
+            ...(deps.file !== undefined ? { file: deps.file } : {}),
+          });
+        }
+        log.logJSON("reviewer response", result);
+        const verdict = parseDecision(result.text);
+        log.logJSON("stage1 triage (derived)", {
+          triage: stage1FromVerdict(verdict.decision),
+          text: result.text.slice(0, 80),
         });
+        applyReviewVerdict(event, reviewID, verdict, log, {
+          reviewer: engineReviewerLabel(),
+          mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
+          projectDir,
+        });
+        return;
       }
-      log.logJSON("reviewer response", result);
-      const verdict = parseDecision(result.text);
-      log.logJSON("stage1 triage (derived)", {
-        triage: stage1FromVerdict(verdict.decision),
-        text: result.text.slice(0, 80),
-      });
-      applyReviewVerdict(event, reviewID, verdict, log, {
-        reviewer: engineReviewerLabel(),
-        mode: deps.readOnly ? "read-only" : "auto",
-        projectDir,
-      });
-      return;
+      log.log(`engine review -> host reviewer (${route.reason}) — engine busy or budget spent`);
     }
   }
 
   // Host-model path: two-stage user-only flow, unchanged.
   const hostContext: DecisionContext = {
     reviewer: hostReviewerLabel(deps.reviewerModel),
-    mode: deps.readOnly ? "read-only" : "auto",
+    mode: deps.modeOverride ?? (deps.readOnly ? "read-only" : "auto"),
     projectDir,
     ...(deps.file !== undefined ? { file: deps.file } : {}),
   };
   const stage1 = await attemptReview(ctx, buildStage1Prompt(req, deps.policy, settings.safetyLevel), deps.reviewerModel, log);
-  if (!stage1) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log, hostContext);
+  if (!stage1) return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, hostContext);
 
   const triage = parseStage1(stage1.text);
   log.logJSON("stage1 triage", { triage, text: stage1.text.slice(0, 80) });
@@ -560,7 +782,7 @@ async function reviewWithLLM(
   }
 
   const result = await attemptReview(ctx, buildStage2Prompt(req, deps.policy, settings.safetyLevel), deps.reviewerModel, log);
-  if (!result) return escalate(event, reviewID, "auto-mode reviewer failed — please decide yourself", log, hostContext);
+  if (!result) return escalate(event, reviewID, "Ревьюер авто-режима не сработал — решите сами", log, hostContext);
 
   log.logJSON("reviewer response", result);
   applyReviewVerdict(event, reviewID, parseDecision(result.text), log, hostContext);
@@ -637,6 +859,14 @@ const SECRET_REVIEWER = "secret-guard";
 
 /** Reviewer label for tier auto-deny decisions: the deterministic layer decided, pre-LLM. */
 const TIER_REVIEWER = "tier-guard";
+
+/**
+ * Reviewer label for a «Разрешить всегда» lift (task #5): neither the
+ * deterministic layer nor the model decided — the OWNER did, on an earlier
+ * ask in this session, and the plugin is only remembering that. Harvest can
+ * tell the three apart by this field.
+ */
+const OWNER_REVIEWER = "owner";
 
 /**
  * Per-review overrides of the settings-driven knobs (hybrid plan, Step 2).
@@ -823,6 +1053,18 @@ export function applyReviewVerdict(
 }
 
 /**
+ * Russian plural for the backstop message's action count: 1 действие,
+ * 2-4 действия, 5+ действий (and the 11-14 exception).
+ */
+function actionsPlural(count: number): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return "действие";
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "действия";
+  return "действий";
+}
+
+/**
  * The shared denial path: count it, then either deny (with the anti-bypass
  * suffix) or escalate to the user via the backstop. deny() OWNS the counter
  * — a SINGLE increment per denial, one counting rule for every path (the
@@ -840,7 +1082,7 @@ function deny(event: Evaluation, reviewID: string, reason: string, log: ReturnTy
   if (counts.consecutive >= MAX_CONSECUTIVE_DENIALS || counts.total >= MAX_TOTAL_DENIALS) {
     counts.consecutive = 0;
     const message =
-      `auto-mode blocked ${counts.total} actions in this session (backstop) — please decide yourself. Last block: ${reason}`;
+      `Авто-режим заблокировал ${counts.total} ${actionsPlural(counts.total)} в этой сессии (подстраховка) — решите сами. Последний блок: ${reason}`;
     recordDecision({ requestID: reviewID, sessionID: event.sessionID, decision: "ask", reason: message, at: Date.now() });
     event.effect = "ask";
     event.message = message;
@@ -922,10 +1164,25 @@ async function attemptReview(
   prompt: string,
   reviewerModel: ReviewerModel | undefined,
   log: ReturnType<typeof createLogger>,
-  system?: string,
+  /**
+   * `system` is the trained-format system prompt (engine path only). `budget`
+   * is the review's wall budget (task #10): the per-attempt timeout is
+   * clamped to what is left of it, and a spent budget stops the retries —
+   * the host path runs without one (its generations are not the bottleneck).
+   */
+  opts: { system?: string; budget?: EngineReviewBudget } = {},
 ): Promise<{ text: string } | undefined> {
+  const { system, budget } = opts;
   let model = reviewerModel;
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt++) {
+    // Queue-aware budget (task #10): clamped to the wall budget left, so a
+    // review that already waited behind a busy engine cannot stack three more
+    // full timeouts on it. A spent budget ends the loop.
+    const timeoutMs = budget === undefined ? REVIEW_TIMEOUT_MS : attemptTimeoutMs(budget);
+    if (budget !== undefined && timeoutMs <= 0) {
+      log.log(`review wall budget (${budget.totalMs}ms) spent — escalating to the user`);
+      break;
+    }
     // Fresh controller per attempt: when withTimeout fires it aborts the
     // controller, which aborts the engine fetch — llama-server stops the
     // generation on client disconnect, so a timed-out review frees the
@@ -948,7 +1205,7 @@ async function attemptReview(
           system,
           controller.signal,
         ),
-        REVIEW_TIMEOUT_MS,
+        timeoutMs,
         controller,
       );
       return { text };
