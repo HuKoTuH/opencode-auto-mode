@@ -512,8 +512,13 @@ export default plugin.defineWindow((ctx) => {
     // Each row is a padded, rounded, hoverable tile: owner's complaint was a
     // flat sheet of same-size same-color lines. Colour comes from the mode's
     // icon (a permission heat scale, see MODE_META), size and weight from the
-    // label, and the quiet meta (the «· текущий» mark, the explanation) from
-    // `text-weak` at a smaller size — hierarchy instead of one uniform block.
+    // label, and the explanation from `text-weak` at a smaller size —
+    // hierarchy instead of one uniform block.
+    //
+    // EVERY label shares one typography (14 / medium / text-base). The
+    // selection is not a wording or weight difference — it is the tile fill
+    // plus a check mark, so the four items read as four peers and only one of
+    // them is marked.
     renderMenu: (view: View, props: { sessionId: string; directory: string }) => {
       const mode = modeCache.get(props.sessionId) ?? "auto";
       return ui.col(
@@ -524,17 +529,24 @@ export default plugin.defineWindow((ctx) => {
           return ui.option(
             {
               key: m,
-              help: meta.detail,
+              // The current mode says so here too: the row itself dropped the
+              // «· текущий» words, the tooltip keeps the fact.
+              help: current ? `${meta.detail} · текущий режим` : meta.detail,
               helpSide: "right",
+              // Accessibility only. The contract's ui.option `selected` is
+              // `aria-selected` and paints NOTHING — unlike a box's `selected`
+              // ("draws the surface-selected fill"). Hence the explicit cues.
               selected: current,
               cursor: "pointer",
-              // The tile shape: breathing room, rounded corners, and a fill
-              // that appears under the pointer (or stays, when selected).
+              // The tile shape: breathing room, rounded corners, a fill under
+              // the pointer. The selected tile gets `accent-subtle` — a tint
+              // that reads on any surface, where `surface-selected` dissolved
+              // into the popover's own raised background.
               pad: 10,
               radius: 8,
               hover: "surface-hover",
               press: "surface-press",
-              fill: current ? "surface-selected" : undefined,
+              fill: current ? "accent-subtle" : undefined,
               onPress: view.Handler(() => setMode(props.sessionId, m)),
             },
             [
@@ -546,13 +558,13 @@ export default plugin.defineWindow((ctx) => {
                 ui.col(
                   { gap: 2, grow: 1 },
                   [
-                    ui.row({ gap: 6, align: "center" }, [
-                      ui.text(meta.label, {
-                        size: 14,
-                        weight: "medium",
-                        color: current ? "text-strong" : "text-base",
-                      }),
-                      current ? ui.text("· текущий", { size: 12, color: "text-weak" }) : null,
+                    ui.row({ gap: 6, align: "center", justify: "between" }, [
+                      ui.text(meta.label, { size: 14, weight: "medium", color: "text-base" }),
+                      // The cue that paints whatever the option-level fill
+                      // does in the host: a real node, in the accent, at the
+                      // label line's end (the column grows, so it lands on the
+                      // tile's right edge).
+                      current ? ui.icon("check", { size: 16, tone: "accent" }) : null,
                     ]),
                     ui.text(meta.detail, { size: 12, color: "text-weak" }),
                   ],
